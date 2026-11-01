@@ -7,6 +7,7 @@
 #include "server_init.hpp"
 #include "steam_audio.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include "stream.hpp"
 
@@ -65,6 +66,7 @@ void SteamAudioPlayer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_path_vis_range"), &SteamAudioPlayer::get_path_vis_range);
 	ClassDB::bind_method(D_METHOD("set_path_vis_range", "p_v"), &SteamAudioPlayer::set_path_vis_range);
 	ClassDB::bind_method(D_METHOD("is_path_active"), &SteamAudioPlayer::is_path_active);
+	ClassDB::bind_method(D_METHOD("get_path_eq"), &SteamAudioPlayer::get_path_eq);
 	ClassDB::bind_method(D_METHOD("get_path_level"), &SteamAudioPlayer::get_path_level);
 	ClassDB::bind_method(D_METHOD("get_occlusion_level"), &SteamAudioPlayer::get_occlusion_level);
 	ClassDB::bind_method(D_METHOD("get_transmission_level"), &SteamAudioPlayer::get_transmission_level);
@@ -175,8 +177,8 @@ SteamAudioPlayer::~SteamAudioPlayer() {
 	iplBinauralEffectRelease(&local_state.fx.binaural);
 	iplReflectionEffectRelease(&local_state.fx.refl);
 	iplAmbisonicsDecodeEffectRelease(&local_state.fx.refl_dec);
-	iplPathEffectRelease(&local_state.fx.path);
-	iplAmbisonicsDecodeEffectRelease(&local_state.fx.path_dec);
+	iplDirectEffectRelease(&local_state.fx.path_eq);
+	iplBinauralEffectRelease(&local_state.fx.path_binaural);
 
 	iplAudioBufferFree(gs->ctx, &local_state.bufs.in);
 	iplAudioBufferFree(gs->ctx, &local_state.bufs.direct);
@@ -184,7 +186,7 @@ SteamAudioPlayer::~SteamAudioPlayer() {
 	iplAudioBufferFree(gs->ctx, &local_state.bufs.mono);
 	iplAudioBufferFree(gs->ctx, &local_state.bufs.refl_ambi);
 	iplAudioBufferFree(gs->ctx, &local_state.bufs.refl_out);
-	iplAudioBufferFree(gs->ctx, &local_state.bufs.path_ambi);
+	iplAudioBufferFree(gs->ctx, &local_state.bufs.path_mono);
 	iplAudioBufferFree(gs->ctx, &local_state.bufs.path_out);
 }
 
@@ -199,8 +201,22 @@ LocalSteamAudioState *SteamAudioPlayer::get_local_state() {
 	return is_local_state_init.load() ? &local_state : nullptr;
 }
 
+// Builds the effects on the game thread when a sound starts. Left to the first mix, it ran inside
+// the audio callback (3.4 ms for one source), and a few sounds starting together dropped a block.
+// Not on entering the tree: a source's convolution buffers are several MB, and most never play.
+void SteamAudioPlayer::prepare_local_state() {
+	if (Engine::get_singleton()->is_editor_hint() || is_local_state_init.load() || !can_load_local_state.load()) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(link->mux);
+	if (!is_local_state_init.load() && can_load_local_state.load()) {
+		init_local_state();
+	}
+}
+
 void SteamAudioPlayer::init_local_state() {
 	SteamAudio::log(SteamAudio::log_debug, "init local state");
+	const auto started = std::chrono::steady_clock::now();
 	auto gs = SteamAudioServer::get_singleton()->get_global_state();
 	if (gs == nullptr) {
 		// Steam Audio is unavailable; the stream falls through to silence and the player keeps
@@ -235,11 +251,10 @@ void SteamAudioPlayer::init_local_state() {
 	refl_effect_cfg.numChannels = ambisonic_channels_from(SteamAudioConfig::max_ambisonics_order);
 	handleErr(iplReflectionEffectCreate(gs->ctx, &gs->audio_cfg, &refl_effect_cfg, &local_state.fx.refl));
 
-	IPLPathEffectSettings path_effect_cfg{};
-	path_effect_cfg.maxOrder = SteamAudioConfig::max_ambisonics_order;
-	path_effect_cfg.spatialize = IPL_FALSE;
-	handleErr(iplPathEffectCreate(gs->ctx, &gs->audio_cfg, &path_effect_cfg, &local_state.fx.path));
-	local_state.fx.path_dec = create_ambisonics_decode_effect(gs->ctx, gs->audio_cfg, gs->hrtf);
+	IPLDirectEffectSettings path_eq_cfg{};
+	path_eq_cfg.numChannels = 1;
+	handleErr(iplDirectEffectCreate(gs->ctx, &gs->audio_cfg, &path_eq_cfg, &local_state.fx.path_eq));
+	handleErr(iplBinauralEffectCreate(gs->ctx, &gs->audio_cfg, &binaural_cfg, &local_state.fx.path_binaural));
 	local_state.path_sh.assign(ambisonic_channels_from(SteamAudioConfig::max_ambisonics_order), 0.0f);
 
 	local_state.fx.refl_dec = create_ambisonics_decode_effect(
@@ -251,7 +266,7 @@ void SteamAudioPlayer::init_local_state() {
 	handleErr(iplAudioBufferAllocate(gs->ctx, 1, gs->audio_cfg.frameSize, &local_state.bufs.mono));
 	handleErr(iplAudioBufferAllocate(gs->ctx, ambisonic_channels_from(SteamAudioConfig::max_ambisonics_order), gs->audio_cfg.frameSize, &local_state.bufs.refl_ambi));
 	handleErr(iplAudioBufferAllocate(gs->ctx, 2, gs->audio_cfg.frameSize, &local_state.bufs.refl_out));
-	handleErr(iplAudioBufferAllocate(gs->ctx, ambisonic_channels_from(SteamAudioConfig::max_ambisonics_order), gs->audio_cfg.frameSize, &local_state.bufs.path_ambi));
+	handleErr(iplAudioBufferAllocate(gs->ctx, 1, gs->audio_cfg.frameSize, &local_state.bufs.path_mono));
 	handleErr(iplAudioBufferAllocate(gs->ctx, 2, gs->audio_cfg.frameSize, &local_state.bufs.path_out));
 	local_state.src.player = this;
 
@@ -259,6 +274,8 @@ void SteamAudioPlayer::init_local_state() {
 
 	SteamAudioServer::get_singleton()->add_local_state(&this->local_state);
 	is_local_state_init.store(true);
+	SteamAudioServer::get_singleton()->note_source_init(
+			std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - started).count());
 }
 
 void SteamAudioPlayer::_notification(int p_what) {
@@ -356,6 +373,10 @@ void SteamAudioPlayer::process_internal(double delta) {
 		set_attenuation_model(ATTENUATION_DISABLED);
 	}
 
+	if (!is_local_state_init.load() && is_playing()) {
+		prepare_local_state();
+	}
+
 	// Sync cfg changes (e.g. runtime property toggles) into local_state.cfg.
 	// local_state.cfg is a copy made at init time, so setters must be reflected here.
 	if (is_local_state_init.load() && cfg_dirty.exchange(false)) {
@@ -370,6 +391,7 @@ void SteamAudioPlayer::play_stream(const Ref<AudioStream> &p_stream, float p_fro
 		return;
 	}
 
+	prepare_local_state();
 	if (this->is_playing()) {
 		this->stop();
 	}
@@ -480,6 +502,14 @@ float SteamAudioPlayer::get_path_vis_threshold() { return cfg.path_vis_threshold
 void SteamAudioPlayer::set_path_vis_threshold(float p_v) { cfg.path_vis_threshold = p_v; cfg_dirty.store(true); }
 float SteamAudioPlayer::get_path_vis_range() { return cfg.path_vis_range; }
 void SteamAudioPlayer::set_path_vis_range(float p_v) { cfg.path_vis_range = p_v; cfg_dirty.store(true); }
+Vector3 SteamAudioPlayer::get_path_eq() {
+	if (!is_local_state_init.load()) {
+		return Vector3();
+	}
+	std::lock_guard<std::mutex> lock(local_state.path_mux);
+	return Vector3(local_state.path_outputs.eqCoeffs[0], local_state.path_outputs.eqCoeffs[1], local_state.path_outputs.eqCoeffs[2]);
+}
+
 bool SteamAudioPlayer::is_path_active() {
 	return is_local_state_init.load() && local_state.path_active.load();
 }
@@ -511,11 +541,10 @@ float SteamAudioPlayer::get_path_level() {
 		return 0.0f;
 	}
 	std::lock_guard<std::mutex> lock(local_state.path_mux);
-	float sum = 0.0f;
-	for (float coefficient : local_state.path_sh) {
-		sum += coefficient * coefficient;
-	}
-	return std::sqrt(sum);
+	// The omnidirectional coefficient over its basis value is the summed gain of the routes; the
+	// rest only says where they come from.
+	constexpr float y00 = 0.28209479f;
+	return local_state.path_sh.empty() ? 0.0f : std::max(local_state.path_sh[0], 0.0f) / y00;
 }
 
 bool SteamAudioPlayer::is_baked_reverb_on() { return cfg.is_baked_reverb_on; }

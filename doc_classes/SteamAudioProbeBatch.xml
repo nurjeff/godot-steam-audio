@@ -58,6 +58,9 @@
 		<member name="height" type="float" setter="set_height" getter="get_height" default="1.5">
 			How far above the floor probes are placed, roughly ear height.
 		</member>
+		<member name="influence_scale" type="float" setter="set_influence_scale" getter="get_influence_scale" default="1.5">
+			How far each probe reaches, as a multiple of [member spacing]. A source or listener outside every probe's reach gets no pathing and no baked reverb. Steam Audio's own value is 1, which leaves gaps above and below the probe layer and around large furniture; probes the point cannot see are ignored either way. Takes effect at the next bake.
+		</member>
 		<member name="path_bake" type="bool" setter="set_bake_pathing" getter="is_bake_pathing" default="true">
 			Bake the shortest sound paths between every pair of probes, which is what [member SteamAudioPlayer.pathing] plays back.
 		</member>

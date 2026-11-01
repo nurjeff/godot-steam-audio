@@ -88,6 +88,7 @@ void SteamAudioGeometry::create_geometry() {
 		return;
 	}
 	created.store(true);
+	SteamAudioServer::get_singleton()->before_mesh_create();
 
 	if (Object::cast_to<MeshInstance3D>(get_parent())) {
 		meshes = create_meshes_from_mesh_inst_3d(Object::cast_to<MeshInstance3D>(get_parent()), gs->scene, mat);
@@ -107,7 +108,7 @@ void SteamAudioGeometry::destroy_geometry() {
 	created.store(false);
 
 	for (auto &mesh : meshes) {
-		iplStaticMeshRelease(&mesh);
+		SteamAudioServer::get_singleton()->release_static_mesh(mesh);
 	}
 	meshes.clear();
 }

@@ -13,7 +13,42 @@
 #include "server_init.hpp"
 #include "steam_audio.hpp"
 #include <algorithm>
+#include <chrono>
+#include <cstring>
 #include <godot_cpp/variant/utility_functions.hpp>
+
+static float ms_since(std::chrono::steady_clock::time_point from) {
+	return std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - from).count();
+}
+
+namespace {
+struct ScopedTimer {
+	std::atomic<float> &out;
+	std::chrono::steady_clock::time_point from = std::chrono::steady_clock::now();
+	explicit ScopedTimer(std::atomic<float> &p_out) : out(p_out) {}
+	~ScopedTimer() { out.store(ms_since(from)); }
+};
+} // namespace
+
+// Only while the reflection thread is parked: it reads the inputs.
+static void clear_reflection_inputs(LocalSteamAudioState *ls) {
+	if (!ls->refl_in_sim) {
+		return;
+	}
+	IPLSimulationInputs inputs{};
+	iplSourceSetInputs(ls->src.src, IPL_SIMULATIONFLAGS_REFLECTIONS, &inputs);
+	ls->refl_in_sim = false;
+}
+
+// No flags: the direct simulator skips its occlusion and transmission rays.
+static void clear_direct_inputs(LocalSteamAudioState *ls) {
+	if (!ls->direct_in_sim) {
+		return;
+	}
+	IPLSimulationInputs inputs{};
+	iplSourceSetInputs(ls->src.src, IPL_SIMULATIONFLAGS_DIRECT, &inputs);
+	ls->direct_in_sim = false;
+}
 
 void SteamAudioServer::tick() {
 	if (Engine::get_singleton()->is_editor_hint()) {
@@ -31,6 +66,7 @@ void SteamAudioServer::tick() {
 		return;
 	}
 	std::lock_guard<std::mutex> tick_lock(self->tick_mux);
+	ScopedTimer tick_timer(self->stat_tick_ms);
 	if (self->listener == nullptr || !self->listener->is_inside_tree()) {
 		if (!self->has_warned_no_listener && !self->local_states.empty()) {
 			self->has_warned_no_listener = true;
@@ -45,171 +81,196 @@ void SteamAudioServer::tick() {
 	SteamAudio::log(SteamAudio::log_debug, "tick");
 
 	// Steam Audio: "This function cannot be called concurrently with any simulation functions."
-	// The reflection simulation is only ever started at the end of this function, on this same
-	// thread, so observing it idle here means it stays idle for the rest of the window.
-	if (!self->is_refl_thread_processing.load()) {
-		self->flush_scene_changes();
-		self->flush_probe_batches();
+	// The worker (reflections and pathing) is only ever started at the end of this function, on
+	// this same thread, so observing it idle here means it stays idle for the rest of the window.
+	const bool worker_idle = !is_refl_thread_processing.load();
+	if (worker_idle) {
+		flush_scene_changes();
+		flush_probe_batches();
 	}
 
-	SteamAudio::log(SteamAudio::log_debug, "tick: committed scene");
+	const Transform3D listener_transform = listener->get_global_transform();
+	const IPLCoordinateSpace3 listener_coords = ipl_coords_from(listener_transform);
+	const Vector3 listener_position = listener_transform.origin;
+	{
+		std::lock_guard<std::mutex> lock(global_state.listener_mux);
+		global_state.listener_coords = listener_coords;
+	}
 
-	self->global_state.listener_coords =
-			ipl_coords_from(self->listener->get_global_transform());
-
-	for (auto ls : self->local_states) {
-		if (ls->src.player == nullptr || !ls->src.player->is_inside_tree()) {
+	for (auto ls : local_states) {
+		AudioStreamPlayer3D *player = ls->src.player;
+		ls->sim_audible = false;
+		if (player == nullptr || !player->is_inside_tree() || !player->is_playing()) {
+			clear_direct_inputs(ls);
 			continue;
 		}
-		if (!ls->src.player->is_playing()) {
+		const Transform3D transform = player->get_global_transform();
+		ls->sim_distance = transform.origin.distance_to(listener_position);
+		// Godot mixes nothing of a player past its max_distance, so nothing there is traced either.
+		const float max_distance = player->get_max_distance();
+		if (max_distance > 0.0f && ls->sim_distance > max_distance) {
+			clear_direct_inputs(ls);
 			continue;
 		}
-
-		Vector3 src_pos = ls->src.player->get_global_position();
-		const IPLCoordinateSpace3 &listener_coords = self->global_state.listener_coords;
-		ls->hrtf_direction = iplCalculateRelativeDirection(self->global_state.ctx, ipl_vec3_from(src_pos),
+		ls->sim_audible = true;
+		ls->sim_coords = ipl_coords_from(transform);
+		ls->sim_direction = iplCalculateRelativeDirection(global_state.ctx, ls->sim_coords.origin,
 				listener_coords.origin, listener_coords.ahead, listener_coords.up);
-
-		IPLDistanceAttenuationModel attn_model{};
-		attn_model.type = IPL_DISTANCEATTENUATIONTYPE_INVERSEDISTANCE;
-		attn_model.minDistance = ls->cfg.min_attn_dist;
-
-		IPLAirAbsorptionModel absorp_model{};
-		absorp_model.type = ls->cfg.air_absorption_model_type;
-		absorp_model.coefficients[0] = ls->cfg.air_absorption_low;
-		absorp_model.coefficients[1] = ls->cfg.air_absorption_mid;
-		absorp_model.coefficients[2] = ls->cfg.air_absorption_high;
-
-		IPLCoordinateSpace3 src_coords = ipl_coords_from(ls->src.player->get_global_transform());
 
 		IPLSimulationInputs inputs{};
 		inputs.flags = IPL_SIMULATIONFLAGS_DIRECT;
-		inputs.distanceAttenuationModel = attn_model;
-		inputs.airAbsorptionModel = absorp_model;
-		inputs.source = src_coords;
+		inputs.distanceAttenuationModel = distance_model(ls);
+		inputs.airAbsorptionModel.type = ls->cfg.air_absorption_model_type;
+		inputs.airAbsorptionModel.coefficients[0] = ls->cfg.air_absorption_low;
+		inputs.airAbsorptionModel.coefficients[1] = ls->cfg.air_absorption_mid;
+		inputs.airAbsorptionModel.coefficients[2] = ls->cfg.air_absorption_high;
+		inputs.source = ls->sim_coords;
 		inputs.occlusionType = IPL_OCCLUSIONTYPE_VOLUMETRIC;
 		inputs.occlusionRadius = ls->cfg.occ_radius;
 		inputs.numOcclusionSamples = ls->cfg.occ_samples;
 		inputs.numTransmissionRays = ls->cfg.transm_rays;
-
+		int flags = 0;
 		if (ls->cfg.is_air_absorp_on) {
-			inputs.directFlags = static_cast<IPLDirectSimulationFlags>(
-					inputs.directFlags |
-					IPL_DIRECTSIMULATIONFLAGS_AIRABSORPTION);
+			flags |= IPL_DIRECTSIMULATIONFLAGS_AIRABSORPTION;
 		}
-
 		if (ls->cfg.is_dist_attn_on) {
-			inputs.directFlags = static_cast<IPLDirectSimulationFlags>(
-					inputs.directFlags |
-					IPL_DIRECTSIMULATIONFLAGS_DISTANCEATTENUATION);
+			flags |= IPL_DIRECTSIMULATIONFLAGS_DISTANCEATTENUATION;
 		}
 		if (ls->cfg.is_occlusion_on) {
-			inputs.directFlags = static_cast<IPLDirectSimulationFlags>(
-					inputs.directFlags |
-					IPL_DIRECTSIMULATIONFLAGS_OCCLUSION |
-					IPL_DIRECTSIMULATIONFLAGS_TRANSMISSION);
+			flags |= IPL_DIRECTSIMULATIONFLAGS_OCCLUSION | IPL_DIRECTSIMULATIONFLAGS_TRANSMISSION;
 		}
 		if (ls->cfg.is_directivity_on) {
 			inputs.directivity.dipoleWeight = ls->cfg.dipole_weight;
 			inputs.directivity.dipolePower = ls->cfg.dipole_power;
-			inputs.directFlags = static_cast<IPLDirectSimulationFlags>(
-					inputs.directFlags |
-					IPL_DIRECTSIMULATIONFLAGS_DIRECTIVITY);
+			flags |= IPL_DIRECTSIMULATIONFLAGS_DIRECTIVITY;
 		}
-
-		SteamAudio::log(SteamAudio::log_debug, "tick: setting inputs");
+		inputs.directFlags = static_cast<IPLDirectSimulationFlags>(flags);
 		iplSourceSetInputs(ls->src.src, IPL_SIMULATIONFLAGS_DIRECT, &inputs);
+		ls->direct_in_sim = true;
 	}
-	SteamAudio::log(SteamAudio::log_debug, "tick: direct inputs set");
 
 	IPLSimulationSharedInputs shared_inputs{};
-	shared_inputs.listener = self->global_state.listener_coords;
-	iplSimulatorSetSharedInputs(self->global_state.sim,
-			IPL_SIMULATIONFLAGS_DIRECT, &shared_inputs);
-	iplSimulatorRunDirect(self->global_state.sim);
-
-	SteamAudio::log(SteamAudio::log_debug, "tick: direct sim complete");
-
-	for (auto ls : self->local_states) {
-		if (ls->src.player == nullptr || !ls->src.player->is_inside_tree()) {
-			continue;
-		}
-		if (!ls->src.player->is_playing()) {
-			continue;
-		}
-
-		IPLSimulationOutputs outputs{};
-		iplSourceGetOutputs(ls->src.src, IPL_SIMULATIONFLAGS_DIRECT, &outputs);
-		ls->direct_outputs = outputs.direct;
+	shared_inputs.listener = listener_coords;
+	iplSimulatorSetSharedInputs(global_state.sim, IPL_SIMULATIONFLAGS_DIRECT, &shared_inputs);
+	{
+		ScopedTimer direct_timer(stat_direct_ms);
+		iplSimulatorRunDirect(global_state.sim);
 	}
 
-	self->run_pathing();
+	for (auto ls : local_states) {
+		if (!ls->sim_audible) {
+			continue;
+		}
+		IPLSimulationOutputs outputs{};
+		iplSourceGetOutputs(ls->src.src, IPL_SIMULATIONFLAGS_DIRECT, &outputs);
+		std::lock_guard<std::mutex> lock(ls->direct_mux);
+		ls->direct_outputs = outputs.direct;
+		ls->hrtf_direction = ls->sim_direction;
+	}
 
-	if (is_refl_thread_processing.load()) {
-		SteamAudio::log(SteamAudio::log_debug, "tick: done, skipping reflections");
+	if (!worker_idle) {
+		SteamAudio::log(SteamAudio::log_debug, "tick: done, worker busy");
 		return;
 	}
 
-	int num_refl_srcs = 0;
-	// Fixed for the rest of this tick, and each read of it is a call into the engine.
-	const Vector3 listener_position = listener != nullptr && listener->is_inside_tree()
-			? listener->get_global_position()
-			: Vector3();
+	// The worker's last pass is complete: take its results, then hand it the next one.
+	harvest_pathing();
+	harvest_reflections();
+	const int num_path_srcs = set_pathing_inputs();
+	const int num_refl_srcs = set_reflection_inputs();
+	stat_path_srcs.store(num_path_srcs);
+	stat_refl_srcs.store(num_refl_srcs);
 
-	// Never block the game thread on the audio thread: a frame without fresh impulse responses
-	// is better than a stall behind a convolution.
-	
-	if (global_state.refl_ir_lock.try_lock()) {
-		for (auto ls : local_states) {
-			if (ls->src.player == nullptr || !ls->src.player->is_inside_tree()) {
-				continue;
-			}
-			if (!ls->src.player->is_playing()) {
-				ls->refl_in_range.store(false);
-				continue;
-			}
-			if (listener == nullptr || !listener->is_inside_tree()) {
-				continue;
-			}
-
-			if (ls->src.player->get_global_position().distance_to(listener_position) > ls->cfg.max_refl_dist) {
-				ls->refl_in_range.store(false);
-				continue;
-			}
-
-			IPLSimulationOutputs outputs;
-			iplSourceGetOutputs(ls->src.src, IPL_SIMULATIONFLAGS_REFLECTIONS, &outputs);
-			ls->refl_outputs = outputs.reflections;
-			ls->reverb_time.store(outputs.reflections.reverbTimes[1]);
-			ls->refl_in_range.store(true);
-		}
-		global_state.refl_ir_lock.unlock();
+	// Nothing wants either, so the worker is not woken at all. That keeps the ray tracer off the
+	// CPU when the features are unused and leaves the scene free to be mutated without waiting.
+	if (num_path_srcs == 0 && num_refl_srcs == 0) {
+		return;
 	}
+	if (num_refl_srcs > 0) {
+		shared_inputs = IPLSimulationSharedInputs{};
+		shared_inputs.listener = listener_coords;
+		shared_inputs.numRays = listener->get_num_refl_rays();
+		shared_inputs.numBounces = listener->get_num_refl_bounces();
+		shared_inputs.duration = listener->get_refl_duration();
+		shared_inputs.order = listener->get_refl_ambisonics_order();
+		shared_inputs.irradianceMinDistance = listener->get_irradiance_min_dist();
+		iplSimulatorSetSharedInputs(global_state.sim, IPL_SIMULATIONFLAGS_REFLECTIONS, &shared_inputs);
+	}
+	if (num_path_srcs > 0) {
+		shared_inputs = IPLSimulationSharedInputs{};
+		shared_inputs.listener = listener_coords;
+		listener_nudge = !listener_nudge;
+		shared_inputs.listener.origin.x += listener_nudge ? 0.001f : -0.001f;
+		iplSimulatorSetSharedInputs(global_state.sim, IPL_SIMULATIONFLAGS_PATHING, &shared_inputs);
+	}
+	{
+		std::unique_lock<std::mutex> lock(refl_mux);
+		worker_runs_reflections = num_refl_srcs > 0;
+		worker_runs_pathing = num_path_srcs > 0;
+		is_refl_thread_processing.store(true);
+		cv.notify_one();
+	}
+	SteamAudio::log(SteamAudio::log_debug, "tick: done");
+}
 
-	for (auto ls : self->local_states) {
-		if (ls->src.player == nullptr || !ls->src.player->is_inside_tree()) {
-			continue;
-		}
-		if (!ls->src.player->is_playing()) {
-			continue;
-		}
-		if (listener == nullptr || !listener->is_inside_tree()) {
-			continue;
-		}
-		if (ls->src.player->get_global_position().distance_to(listener_position) > ls->cfg.max_refl_dist) {
-			continue;
-		}
+// Same curve for every simulation of a source, so its reflections and paths fall off as its
+// direct sound does.
+IPLDistanceAttenuationModel SteamAudioServer::distance_model(const LocalSteamAudioState *ls) {
+	IPLDistanceAttenuationModel model{};
+	model.type = IPL_DISTANCEATTENUATIONTYPE_INVERSEDISTANCE;
+	model.minDistance = ls->cfg.min_attn_dist;
+	return model;
+}
 
-		auto player = dynamic_cast<SteamAudioPlayer *>(ls->src.player);
-		if (player == nullptr || !player->is_reflection_on()) {
+// Worker idle. Never blocks on the audio thread: a pass without fresh impulse responses is
+// better than a stall behind a convolution.
+void SteamAudioServer::harvest_reflections() {
+	if (!global_state.refl_ir_lock.try_lock()) {
+		return;
+	}
+	for (auto ls : local_states) {
+		// Not simulated last pass: whatever the simulator still holds is from an older position.
+		if (!ls->refl_in_sim || ls->src.player == nullptr || !ls->src.player->is_inside_tree() ||
+				!ls->src.player->is_playing()) {
+			ls->refl_in_range.store(false);
 			continue;
 		}
+		IPLSimulationOutputs outputs{};
+		iplSourceGetOutputs(ls->src.src, IPL_SIMULATIONFLAGS_REFLECTIONS, &outputs);
+		ls->refl_outputs = outputs.reflections;
+		ls->reverb_time.store(outputs.reflections.reverbTimes[1]);
+		ls->refl_in_range.store(true);
+	}
+	global_state.refl_ir_lock.unlock();
+}
 
-		IPLCoordinateSpace3 src_coords = ipl_coords_from(ls->src.player->get_global_transform());
-
+// Worker idle. The simulator only has room for max_reflection_sources, so the nearest get it.
+// Sources already in get a 10% head start, so two at about the same distance do not trade the
+// slot every pass and cut each other's reverb in and out.
+int SteamAudioServer::set_reflection_inputs() {
+	refl_candidates.clear();
+	for (auto ls : local_states) {
+		if (ls->sim_audible && ls->cfg.is_reflection_on && ls->sim_distance <= ls->cfg.max_refl_dist) {
+			refl_candidates.emplace_back(ls->sim_distance * (ls->refl_in_sim ? 0.9f : 1.0f), ls);
+		} else {
+			clear_reflection_inputs(ls);
+		}
+	}
+	const size_t room = size_t(std::max(SteamAudioConfig::max_num_refl_srcs, 0));
+	if (refl_candidates.size() > room) {
+		std::sort(refl_candidates.begin(), refl_candidates.end(),
+				[](const auto &a, const auto &b) { return a.first < b.first; });
+		for (size_t i = room; i < refl_candidates.size(); i++) {
+			clear_reflection_inputs(refl_candidates[i].second);
+		}
+		refl_candidates.resize(room);
+	}
+	for (auto &candidate : refl_candidates) {
+		LocalSteamAudioState *ls = candidate.second;
 		IPLSimulationInputs inputs{};
 		inputs.flags = IPL_SIMULATIONFLAGS_REFLECTIONS;
-		inputs.source = src_coords;
+		inputs.source = ls->sim_coords;
+		inputs.distanceAttenuationModel = distance_model(ls);
 		// Zero here means "scale the simulated reverb to nothing", which left parametric and
 		// hybrid reverb silent.
 		inputs.reverbScale[0] = 1.0f;
@@ -222,48 +283,10 @@ void SteamAudioServer::tick() {
 			inputs.bakedDataIdentifier.type = IPL_BAKEDDATATYPE_REFLECTIONS;
 			inputs.bakedDataIdentifier.variation = IPL_BAKEDDATAVARIATION_REVERB;
 		}
-
 		iplSourceSetInputs(ls->src.src, IPL_SIMULATIONFLAGS_REFLECTIONS, &inputs);
-		num_refl_srcs++;
+		ls->refl_in_sim = true;
 	}
-
-	// Nothing wants reflections, so do not wake the reflection thread at all. This keeps the
-	// ray tracer off the CPU when the feature is unused, and leaves the scene free to be
-	// mutated without waiting. Players stop applying the effect when their flag is off, so no
-	// stale impulse response is left ringing.
-	if (num_refl_srcs == 0) {
-		SteamAudio::log(SteamAudio::log_debug, "tick: done, no sources want reflections");
-		return;
-	}
-
-	if (num_refl_srcs > SteamAudioConfig::max_num_refl_srcs && !has_warned_refl_src_limit) {
-		has_warned_refl_src_limit = true;
-		UtilityFunctions::push_warning(vformat(
-				"%d sources have reflections enabled, but SteamAudioConfig.max_reflection_sources is %d. "
-				"Raise it before the extension initializes, or reduce the number of reflective sources.",
-				num_refl_srcs, SteamAudioConfig::max_num_refl_srcs));
-	}
-
-	if (listener == nullptr || !listener->is_inside_tree()) {
-		return;
-	}
-	shared_inputs = IPLSimulationSharedInputs{};
-	shared_inputs.listener = global_state.listener_coords;
-	shared_inputs.numRays = listener->get_num_refl_rays();
-	shared_inputs.numBounces = listener->get_num_refl_bounces();
-	shared_inputs.duration = listener->get_refl_duration();
-	shared_inputs.order = listener->get_refl_ambisonics_order();
-	shared_inputs.irradianceMinDistance = listener->get_irradiance_min_dist();
-	iplSimulatorSetSharedInputs(global_state.sim, IPL_SIMULATIONFLAGS_REFLECTIONS, &shared_inputs);
-
-	{
-		// notify reflection thread and tell it it can start running again
-		std::unique_lock<std::mutex> lock(refl_mux);
-		is_refl_thread_processing.store(true);
-		cv.notify_one();
-	}
-
-	SteamAudio::log(SteamAudio::log_debug, "tick: done");
+	return int(refl_candidates.size());
 }
 
 GlobalSteamAudioState *SteamAudioServer::get_global_state(bool should_init) {
@@ -331,21 +354,40 @@ void SteamAudioServer::start_refl_sim() {
 }
 
 void SteamAudioServer::run_refl_sim() {
-	while (this->is_running.load()) {
+	while (is_running.load()) {
+		bool run_reflections = false;
+		bool run_pathing = false;
 		{
 			std::unique_lock<std::mutex> lock(this->refl_mux);
 			cv.wait(lock, [&] { return is_refl_thread_processing.load() || !is_running.load(); });
+			run_reflections = worker_runs_reflections;
+			run_pathing = worker_runs_pathing;
+		}
+		// Woken to shut down: the scene and simulator are about to go.
+		if (!is_running.load()) {
+			break;
 		}
 		// Skipping a round after the source list changed is belt and braces: the simulator's own
 		// source list is only mutated from remove_source, which parks this thread first, and this
-		// thread never touches local_states. It costs one stale frame of impulse response.
+		// thread never touches local_states. It costs one stale pass.
 		if (local_states_have_changed.load()) {
 			local_states_have_changed.store(false);
 			mark_refl_idle();
 			continue;
 		}
-		SteamAudio::log(SteamAudio::log_debug, "running reflection sim");
-		iplSimulatorRunReflections(global_state.sim);
+		if (run_reflections) {
+			SteamAudio::log(SteamAudio::log_debug, "running reflection sim");
+			ScopedTimer refl_timer(stat_refl_ms);
+			iplSimulatorRunReflections(global_state.sim);
+		}
+		if (run_reflections) {
+			stat_refl_passes.fetch_add(1);
+		}
+		if (run_pathing) {
+			ScopedTimer pathing_timer(stat_pathing_ms);
+			iplSimulatorRunPathing(global_state.sim);
+			pathing_passes.fetch_add(1);
+		}
 		mark_refl_idle();
 	}
 }
@@ -411,6 +453,7 @@ static void clear_pathing_inputs(LocalSteamAudioState *ls) {
 	iplSourceSetInputs(ls->src.src, IPL_SIMULATIONFLAGS_PATHING, &inputs);
 	ls->path_in_sim = false;
 	ls->path_active.store(false);
+	ls->path_last.clear();
 }
 
 // Probe batches enter the simulator here, inside tick()'s window, because both the bake and
@@ -533,28 +576,24 @@ IPLProbeBatch SteamAudioServer::get_pathing_probes() const {
 	return probe_batches.front()->get_batch();
 }
 
-// Pathing traces against the scene, so it runs here rather than on the reflection thread: the
-// caller has already parked that thread and committed everything.
-void SteamAudioServer::run_pathing() {
+// Worker idle. Pathing traces against the scene (path validation, and the real-time search for
+// another route when a baked one is blocked), which with stale probes took 20 ms and more per
+// call, so it runs on the worker after the reflections rather than on the game thread.
+int SteamAudioServer::set_pathing_inputs() {
 	IPLProbeBatch probes = get_pathing_probes();
-	if (probes == nullptr) {
-		for (auto ls : local_states) {
-			ls->path_active.store(false);
-		}
-		return;
-	}
-
 	int num_path_srcs = 0;
 	for (auto ls : local_states) {
-		if (ls->src.player == nullptr || !ls->src.player->is_inside_tree() || !ls->src.player->is_playing() ||
-				!ls->cfg.is_pathing_on) {
+		if (probes == nullptr || !ls->sim_audible || !ls->cfg.is_pathing_on) {
 			clear_pathing_inputs(ls);
+			if (probes == nullptr) {
+				ls->path_active.store(false);
+			}
 			continue;
 		}
-
 		IPLSimulationInputs inputs{};
 		inputs.flags = IPL_SIMULATIONFLAGS_PATHING;
-		inputs.source = ipl_coords_from(ls->src.player->get_global_transform());
+		inputs.source = ls->sim_coords;
+		inputs.distanceAttenuationModel = distance_model(ls);
 		inputs.pathingProbes = probes;
 		inputs.visRadius = ls->cfg.path_vis_radius;
 		inputs.visThreshold = ls->cfg.path_vis_threshold;
@@ -569,38 +608,42 @@ void SteamAudioServer::run_pathing() {
 		ls->path_in_sim = true;
 		num_path_srcs++;
 	}
-	if (num_path_srcs == 0) {
-		return;
+	return num_path_srcs;
+}
+
+// Worker idle: copies what its last pass found for each source it simulated.
+void SteamAudioServer::harvest_pathing() {
+	const uint32_t passes = pathing_passes.load();
+	if (passes == harvested_passes) {
+		return; // No pass ran since the last look (one skipped while sources changed).
 	}
-
-	IPLSimulationSharedInputs shared{};
-	shared.listener = global_state.listener_coords;
-	iplSimulatorSetSharedInputs(global_state.sim, IPL_SIMULATIONFLAGS_PATHING, &shared);
-	iplSimulatorRunPathing(global_state.sim);
-
+	harvested_passes = passes;
 	for (auto ls : local_states) {
-		if (!ls->cfg.is_pathing_on || ls->src.player == nullptr || !ls->src.player->is_inside_tree()) {
-			continue;
-		}
-		if (!ls->src.player->is_playing()) {
+		if (!ls->path_in_sim) {
 			continue;
 		}
 		IPLSimulationOutputs outputs{};
 		iplSourceGetOutputs(ls->src.src, IPL_SIMULATIONFLAGS_PATHING, &outputs);
+		const int channels = std::min(ambisonic_channels_from(ls->cfg.pathing_order), int(ls->path_sh.size()));
+		bool kept = outputs.pathing.shCoeffs != nullptr && int(ls->path_last.size()) == channels;
+		for (int i = 0; kept && i < channels; i++) {
+			kept = std::memcmp(&outputs.pathing.shCoeffs[i], &ls->path_last[i], sizeof(float)) == 0;
+		}
+		ls->path_last.assign(channels, 0.0f);
+		for (int i = 0; outputs.pathing.shCoeffs != nullptr && i < channels; i++) {
+			ls->path_last[i] = outputs.pathing.shCoeffs[i];
+		}
 		std::lock_guard<std::mutex> lock(ls->path_mux);
-		int channels = std::min(ambisonic_channels_from(ls->cfg.pathing_order), int(ls->path_sh.size()));
 		for (int i = 0; i < IPL_NUM_BANDS; i++) {
 			ls->path_outputs.eqCoeffs[i] = outputs.pathing.eqCoeffs[i];
 		}
 		float energy = 0.0f;
-		if (outputs.pathing.shCoeffs != nullptr) {
-			for (int i = 0; i < channels; i++) {
-				ls->path_sh[i] = outputs.pathing.shCoeffs[i];
-				energy += ls->path_sh[i] * ls->path_sh[i];
-			}
+		for (int i = 0; i < int(ls->path_sh.size()); i++) {
+			float coefficient = !kept && i < channels ? ls->path_last[i] : 0.0f;
+			ls->path_sh[i] = coefficient;
+			energy += coefficient * coefficient;
 		}
-		// The coefficients come back all-zero when nothing reaches the listener, which is the
-		// only signal that there is no route. Skip the effect rather than convolve silence.
+		// All-zero coefficients are how Steam Audio says no route reaches the listener.
 		ls->path_active.store(energy > 0.0f);
 	}
 }
@@ -775,7 +818,42 @@ SteamAudioServer::~SteamAudioServer() {
 
 // Releasing a null handle is a no-op in Steam Audio, so this also serves the partial state left
 // behind by a failed initialization.
+void SteamAudioServer::release_static_mesh(IPLStaticMesh &mesh) {
+	if (mesh == nullptr) {
+		return;
+	}
+	if (is_global_state_init.load() && SteamAudioConfig::scene_type == IPL_SCENETYPE_EMBREE) {
+		std::lock_guard<std::mutex> lock(scene_mux);
+		kept_static_meshes.push_back(mesh);
+		mesh = nullptr;
+		return;
+	}
+	iplStaticMeshRelease(&mesh);
+}
+
+void SteamAudioServer::release_instanced_mesh(IPLInstancedMesh &mesh) {
+	if (mesh == nullptr) {
+		return;
+	}
+	if (is_global_state_init.load() && SteamAudioConfig::scene_type == IPL_SCENETYPE_EMBREE) {
+		std::lock_guard<std::mutex> lock(scene_mux);
+		kept_instanced_meshes.push_back(mesh);
+		mesh = nullptr;
+		return;
+	}
+	iplInstancedMeshRelease(&mesh);
+}
+
 void SteamAudioServer::release_global_state() {
+	// Before the scene, which they hold on to.
+	for (auto &mesh : kept_static_meshes) {
+		iplStaticMeshRelease(&mesh);
+	}
+	kept_static_meshes.clear();
+	for (auto &mesh : kept_instanced_meshes) {
+		iplInstancedMeshRelease(&mesh);
+	}
+	kept_instanced_meshes.clear();
 	iplAmbisonicsDecodeEffectRelease(&global_state.ambi_dec_effect);
 	iplAmbisonicsEncodeEffectRelease(&global_state.ambi_enc_effect);
 	iplHRTFRelease(&global_state.hrtf);
@@ -814,8 +892,31 @@ bool SteamAudioServer::save_scene_obj(const String &path) {
 	return true;
 }
 
+Dictionary SteamAudioServer::get_stats() const {
+	Dictionary stats;
+	int direct = 0;
+	for (auto ls : local_states) {
+		direct += ls->direct_in_sim ? 1 : 0;
+	}
+	stats["tick_ms"] = stat_tick_ms.load();
+	stats["direct_ms"] = stat_direct_ms.load();
+	stats["pathing_ms"] = stat_pathing_ms.load();
+	stats["reflections_ms"] = stat_refl_ms.load();
+	stats["reflection_passes"] = stat_refl_passes.load();
+	stats["direct_sources"] = direct;
+	stats["pathing_sources"] = stat_path_srcs.load();
+	stats["reflection_sources"] = stat_refl_srcs.load();
+	stats["sources"] = int(local_states.size());
+	stats["static_meshes"] = num_static_meshes;
+	stats["dynamic_meshes"] = int(dynamic_meshes.size());
+	stats["scene_type"] = int(SteamAudioConfig::scene_type);
+	stats["slowest_source_init_ms"] = stat_source_init_ms.load();
+	return stats;
+}
+
 void SteamAudioServer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("tick"), &SteamAudioServer::tick);
+	ClassDB::bind_method(D_METHOD("get_stats"), &SteamAudioServer::get_stats);
 	ClassDB::bind_method(D_METHOD("save_scene_obj", "path"), &SteamAudioServer::save_scene_obj, DEFVAL("user://steam_audio_scene.obj"));
 	ClassDB::bind_static_method("SteamAudioServer", D_METHOD("get_singleton"),
 			&SteamAudioServer::get_singleton);

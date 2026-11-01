@@ -64,40 +64,36 @@ static void fill_silence(AudioFrame *buffer, int32_t from, int32_t to) {
 // listener's probes. It carries nothing about where the source is, so on its own a source on the
 // far side of a closed door arrives at full strength, louder than it would be in the same room.
 // Send it in at the gain its direct path would have had, which is what a reverb send is.
-static float baked_reverb_send(const LocalSteamAudioState *ls) {
+static float baked_reverb_send(const LocalSteamAudioState *ls, const IPLDirectEffectParams &direct) {
 	float send = 1.0f;
 	if (ls->cfg.is_dist_attn_on) {
-		send *= ls->direct_outputs.distanceAttenuation;
+		send *= direct.distanceAttenuation;
 	}
 	if (ls->cfg.is_occlusion_on) {
-		const float *transmission = ls->direct_outputs.transmission;
-		float through = (transmission[0] + transmission[1] + transmission[2]) / 3.0f;
-		float occlusion = ls->direct_outputs.occlusion;
-		send *= occlusion + (1.0f - occlusion) * through;
+		float through = (direct.transmission[0] + direct.transmission[1] + direct.transmission[2]) / 3.0f;
+		send *= direct.occlusion + (1.0f - direct.occlusion) * through;
 	}
 	return std::clamp(send, 0.0f, 1.0f);
 }
 
-// A path's EQ describes what bending around obstacles costs, not what travelling the distance
-// costs, and its SH coefficients come back at much the same magnitude however far the route ran.
-// Measured across a two-storey house, the hall, the room directly above the source and the
-// landing all read within 0.8 dB of each other. Send the path in at the distance gain the source
-// already has, so a room away is quieter than next door.
-// With the source in sight, the path simulator returns the direct line itself as a path
-// (path_simulator.cpp), a second copy of the direct sound. Weighted by how occluded the source is,
-// the path takes over as the direct sound fades instead of doubling it.
-static float path_send(const LocalSteamAudioState *ls) {
-	float send = ls->cfg.is_occlusion_on ? 1.0f - ls->direct_outputs.occlusion : 1.0f;
-	if (ls->cfg.is_dist_attn_on) {
-		send *= ls->direct_outputs.distanceAttenuation;
-	}
-	return std::clamp(send, 0.0f, 1.0f);
+// The path's SH coefficients already fall off with the length of the route (path_simulator.cpp:
+// weight / max(length, 1), with the virtual source placed that far away), so distance is not
+// applied again here. With the source in sight the simulator returns the direct line itself as a
+// path, a second copy of the direct sound; weighted by how occluded the source is, the path takes
+// over as the direct sound fades instead of doubling it.
+static float path_send(const LocalSteamAudioState *ls, const IPLDirectEffectParams &direct) {
+	return ls->cfg.is_occlusion_on ? std::clamp(1.0f - direct.occlusion, 0.0f, 1.0f) : 1.0f;
 }
 
 // Baked reverb is sent at the direct path's gain; simulated reflections already carry their
 // own. Both are then scaled by the player's mix, which is a taste setting, not physics.
-static float reflection_send(const LocalSteamAudioState *ls) {
-	return (ls->cfg.is_baked_reverb_on ? baked_reverb_send(ls) : 1.0f) * ls->cfg.reflection_mix;
+static float reflection_send(const LocalSteamAudioState *ls, const IPLDirectEffectParams &direct) {
+	return (ls->cfg.is_baked_reverb_on ? baked_reverb_send(ls, direct) : 1.0f) * ls->cfg.reflection_mix;
+}
+
+static IPLCoordinateSpace3 listener_now(GlobalSteamAudioState *gs) {
+	std::lock_guard<std::mutex> lock(gs->listener_mux);
+	return gs->listener_coords;
 }
 
 static void scale_buffer(IPLAudioBuffer &buffer, float gain) {
@@ -120,7 +116,7 @@ static IPLVector3 unit_or_ahead(IPLVector3 v) {
 // Writes the direct path into bufs.out. It goes through the HRTF as a point, as Steam Audio's own
 // engine plugins render it: encoding it to first-order ambisonics and decoding that binaurally took
 // 6 to 15 dB off everything above 1 kHz.
-static void render_direct(GlobalSteamAudioState *gs, LocalSteamAudioState *ls) {
+static void render_direct(GlobalSteamAudioState *gs, LocalSteamAudioState *ls, IPLVector3 direction) {
 	if (!ls->cfg.is_ambisonics_on) {
 		for (int i = 0; i < ls->bufs.out.numChannels; i++) {
 			for (int j = 0; j < ls->bufs.out.numSamples; j++) {
@@ -131,11 +127,51 @@ static void render_direct(GlobalSteamAudioState *gs, LocalSteamAudioState *ls) {
 	}
 	iplAudioBufferDownmix(gs->ctx, &ls->bufs.direct, &ls->bufs.mono);
 	IPLBinauralEffectParams params{};
-	params.direction = unit_or_ahead(ls->hrtf_direction);
+	params.direction = unit_or_ahead(direction);
 	params.interpolation = IPL_HRTFINTERPOLATION_BILINEAR;
 	params.spatialBlend = 1.0f;
 	params.hrtf = gs->hrtf;
 	iplBinauralEffectApply(ls->fx.binaural, &params, &ls->bufs.mono, &ls->bufs.out);
+}
+
+// Writes the paths into bufs.path_out as one point source: their summed gain and EQ through the
+// mono direct effect, then the HRTF from the direction they arrive from. Steam Audio's SH
+// (sh.cpp: Google's basis without the Condon-Shortley phase, axes converted from its own) put
+// 0.2821 * gain in the first coefficient and 0.4886 * gain * (-x, y, -z) of the world-space
+// arrival direction in the next three. Returns that direction in the listener's space.
+static IPLVector3 render_path(GlobalSteamAudioState *gs, LocalSteamAudioState *ls, const float *sh, int count,
+		const float *eq, float send, const IPLCoordinateSpace3 &listener, IPLVector3 fallback) {
+	IPLDirectEffectParams params{};
+	params.flags = static_cast<IPLDirectEffectFlags>(IPL_DIRECTEFFECTFLAGS_APPLYDISTANCEATTENUATION |
+			IPL_DIRECTEFFECTFLAGS_APPLYOCCLUSION | IPL_DIRECTEFFECTFLAGS_APPLYTRANSMISSION);
+	params.transmissionType = IPL_TRANSMISSIONTYPE_FREQDEPENDENT;
+	params.occlusion = 0.0f;
+	params.distanceAttenuation = std::max(sh[0], 0.0f) / 0.28209479f * send;
+	// What bending around the route's corners costs per band (UTD, deviation.cpp), overall loss
+	// included. Normalized to its loudest band, as the path effect's normalizeEQ did, a source around
+	// a corner came through as clear as one in the open and drowned out its muffled direct sound.
+	for (int i = 0; i < IPL_NUM_BANDS; i++) {
+		params.transmission[i] = std::clamp(eq[i], 0.0f, 1.0f);
+	}
+	iplDirectEffectApply(ls->fx.path_eq, &params, &ls->bufs.mono, &ls->bufs.path_mono);
+
+	IPLVector3 direction = fallback;
+	if (count >= 4) {
+		const IPLVector3 world{ -sh[1], sh[2], -sh[3] };
+		const float length = std::sqrt(world.x * world.x + world.y * world.y + world.z * world.z);
+		if (length > 1e-6f) {
+			const IPLVector3 toward{ listener.origin.x + world.x / length, listener.origin.y + world.y / length,
+				listener.origin.z + world.z / length };
+			direction = iplCalculateRelativeDirection(gs->ctx, toward, listener.origin, listener.ahead, listener.up);
+		}
+	}
+	IPLBinauralEffectParams binaural{};
+	binaural.direction = unit_or_ahead(direction);
+	binaural.interpolation = IPL_HRTFINTERPOLATION_BILINEAR;
+	binaural.spatialBlend = 1.0f;
+	binaural.hrtf = gs->hrtf;
+	iplBinauralEffectApply(ls->fx.path_binaural, &binaural, &ls->bufs.path_mono, &ls->bufs.path_out);
+	return direction;
 }
 
 int32_t SteamAudioStreamPlayback::_mix(AudioFrame *buffer, float rate_scale, int32_t frames) {
@@ -184,6 +220,12 @@ int32_t SteamAudioStreamPlayback::_mix(AudioFrame *buffer, float rate_scale, int
 	return written > 0 ? written : 0;
 }
 
+void SteamAudioStreamPlayback::snapshot(LocalSteamAudioState *ls) {
+	std::lock_guard<std::mutex> lock(ls->direct_mux);
+	direct_now = ls->direct_outputs;
+	direction_now = ls->hrtf_direction;
+}
+
 // Runs one fixed-size Steam Audio block. Returns how many frames of it are valid.
 int SteamAudioStreamPlayback::process_block(GlobalSteamAudioState *gs, LocalSteamAudioState *ls, float rate_scale) {
 	if (tail_requested.load()) {
@@ -219,33 +261,34 @@ int SteamAudioStreamPlayback::process_block(GlobalSteamAudioState *gs, LocalStea
 		ls->bufs.in.data[1][i] = 0.0f;
 	}
 
+	snapshot(ls);
 	if (ls->cfg.is_air_absorp_on) {
-		ls->direct_outputs.flags = static_cast<IPLDirectEffectFlags>(
-				ls->direct_outputs.flags |
+		direct_now.flags = static_cast<IPLDirectEffectFlags>(
+				direct_now.flags |
 				IPL_DIRECTEFFECTFLAGS_APPLYAIRABSORPTION);
 	}
 
 	if (ls->cfg.is_dist_attn_on) {
-		ls->direct_outputs.flags = static_cast<IPLDirectEffectFlags>(
-				ls->direct_outputs.flags |
+		direct_now.flags = static_cast<IPLDirectEffectFlags>(
+				direct_now.flags |
 				IPL_DIRECTEFFECTFLAGS_APPLYDISTANCEATTENUATION);
 	}
 	if (ls->cfg.is_occlusion_on) {
-		ls->direct_outputs.flags = static_cast<IPLDirectEffectFlags>(
-				ls->direct_outputs.flags |
+		direct_now.flags = static_cast<IPLDirectEffectFlags>(
+				direct_now.flags |
 				IPL_DIRECTEFFECTFLAGS_APPLYOCCLUSION |
 				IPL_DIRECTEFFECTFLAGS_APPLYTRANSMISSION);
-		ls->direct_outputs.transmissionType = ls->cfg.transmission_type;
+		direct_now.transmissionType = ls->cfg.transmission_type;
 	}
 	if (ls->cfg.is_directivity_on) {
-		ls->direct_outputs.flags = static_cast<IPLDirectEffectFlags>(
-				ls->direct_outputs.flags |
+		direct_now.flags = static_cast<IPLDirectEffectFlags>(
+				direct_now.flags |
 				IPL_DIRECTEFFECTFLAGS_APPLYDIRECTIVITY);
 	}
 
-	if (ls->direct_outputs.flags != 0) {
+	if (direct_now.flags != 0) {
 		iplDirectEffectApply(
-				ls->fx.direct, &ls->direct_outputs,
+				ls->fx.direct, &direct_now,
 				&ls->bufs.in, &ls->bufs.direct);
 	} else {
 		for (int i = 0; i < ls->bufs.direct.numChannels; i++) {
@@ -258,10 +301,10 @@ int SteamAudioStreamPlayback::process_block(GlobalSteamAudioState *gs, LocalStea
 	}
 	// Only the direct path; reflections and paths are fed from the dry input.
 	scale_buffer(ls->bufs.direct, ls->cfg.direct_mix);
-	render_direct(gs, ls);
+	render_direct(gs, ls, direction_now);
 
 	IPLAmbisonicsDecodeEffectParams dec_params{};
-	dec_params.orientation = gs->listener_coords;
+	dec_params.orientation = listener_now(gs);
 	dec_params.order = ls->cfg.ambisonics_order;
 	dec_params.hrtf = gs->hrtf;
 	dec_params.binaural = IPL_TRUE;
@@ -277,31 +320,28 @@ int SteamAudioStreamPlayback::process_block(GlobalSteamAudioState *gs, LocalStea
 		iplAudioBufferDownmix(gs->ctx, &ls->bufs.in, &ls->bufs.mono);
 	}
 
+	if (wants_paths && !path_was_on) {
+		// Whatever they last interpolated toward is from the last time a route existed.
+		iplDirectEffectReset(ls->fx.path_eq);
+		iplBinauralEffectReset(ls->fx.path_binaural);
+	}
+	path_was_on = wants_paths;
 	if (wants_paths) {
-		// Copied off the shared vector so the simulation thread can keep writing into it.
-		// Sized for the highest order the config allows, so the copy is never short.
-		float sh[ambisonic_channels_from(5)] = {};
-		IPLPathEffectParams path_params{};
+		// Copied off the shared vector so the game thread can keep writing into it.
+		float sh[4] = {};
+		float eq[IPL_NUM_BANDS] = {};
+		int count = 0;
 		{
 			std::lock_guard<std::mutex> lock(ls->path_mux);
 			for (int i = 0; i < IPL_NUM_BANDS; i++) {
-				path_params.eqCoeffs[i] = ls->path_outputs.eqCoeffs[i];
+				eq[i] = ls->path_outputs.eqCoeffs[i];
 			}
-			int copied = std::min(int(ls->path_sh.size()), int(sizeof(sh) / sizeof(sh[0])));
-			for (int i = 0; i < copied; i++) {
+			count = std::min(int(ls->path_sh.size()), 4);
+			for (int i = 0; i < count; i++) {
 				sh[i] = ls->path_sh[i];
 			}
 		}
-		path_params.shCoeffs = sh;
-		path_params.order = ls->cfg.pathing_order;
-		path_params.binaural = IPL_FALSE;
-		path_params.normalizeEQ = IPL_TRUE;
-		iplPathEffectApply(ls->fx.path, &path_params, &ls->bufs.mono, &ls->bufs.path_ambi);
-		// Decoded at the order the path effect wrote, not the source's own ambisonics setting.
-		IPLAmbisonicsDecodeEffectParams path_dec_params = dec_params;
-		path_dec_params.order = ls->cfg.pathing_order;
-		iplAmbisonicsDecodeEffectApply(ls->fx.path_dec, &path_dec_params, &ls->bufs.path_ambi, &ls->bufs.path_out);
-		scale_buffer(ls->bufs.path_out, path_send(ls));
+		path_direction_now = render_path(gs, ls, sh, count, eq, path_send(ls, direct_now), dec_params.orientation, direction_now);
 		iplAudioBufferMix(gs->ctx, &ls->bufs.path_out, &ls->bufs.out);
 	}
 
@@ -328,7 +368,7 @@ int SteamAudioStreamPlayback::process_block(GlobalSteamAudioState *gs, LocalStea
 		iplAmbisonicsDecodeEffectApply(
 				ls->fx.refl_dec, &refl_dec_params,
 				&ls->bufs.refl_ambi, &ls->bufs.refl_out);
-		scale_buffer(ls->bufs.refl_out, reflection_send(ls));
+		scale_buffer(ls->bufs.refl_out, reflection_send(ls, direct_now));
 		iplAudioBufferMix(gs->ctx, &ls->bufs.refl_out, &ls->bufs.out);
 	}
 	gs->refl_ir_lock.unlock();
@@ -364,7 +404,7 @@ int SteamAudioStreamPlayback::process_tail_block(GlobalSteamAudioState *gs, Loca
 	}
 
 	IPLAmbisonicsDecodeEffectParams dec_params{};
-	dec_params.orientation = gs->listener_coords;
+	dec_params.orientation = listener_now(gs);
 	dec_params.order = ls->cfg.ambisonics_order;
 	dec_params.hrtf = gs->hrtf;
 	dec_params.binaural = IPL_TRUE;
@@ -375,16 +415,18 @@ int SteamAudioStreamPlayback::process_tail_block(GlobalSteamAudioState *gs, Loca
 	}
 	scale_buffer(ls->bufs.direct, ls->cfg.direct_mix);
 	// The binaural effect's own convolution tail drains through the extra blocks fed below.
-	render_direct(gs, ls);
+	render_direct(gs, ls, direction_now);
 
-	if (ls->cfg.is_pathing_on) {
-		if (iplPathEffectGetTail(ls->fx.path, &ls->bufs.path_ambi) == IPL_AUDIOEFFECTSTATE_TAILREMAINING) {
+	if (path_was_on) {
+		if (iplDirectEffectGetTail(ls->fx.path_eq, &ls->bufs.path_mono) == IPL_AUDIOEFFECTSTATE_TAILREMAINING) {
 			remaining = true;
 		}
-		IPLAmbisonicsDecodeEffectParams path_dec_params = dec_params;
-		path_dec_params.order = ls->cfg.pathing_order;
-		iplAmbisonicsDecodeEffectApply(ls->fx.path_dec, &path_dec_params, &ls->bufs.path_ambi, &ls->bufs.path_out);
-		scale_buffer(ls->bufs.path_out, path_send(ls));
+		IPLBinauralEffectParams binaural{};
+		binaural.direction = unit_or_ahead(path_direction_now);
+		binaural.interpolation = IPL_HRTFINTERPOLATION_BILINEAR;
+		binaural.spatialBlend = 1.0f;
+		binaural.hrtf = gs->hrtf;
+		iplBinauralEffectApply(ls->fx.path_binaural, &binaural, &ls->bufs.path_mono, &ls->bufs.path_out);
 		iplAudioBufferMix(gs->ctx, &ls->bufs.path_out, &ls->bufs.out);
 	}
 
@@ -395,7 +437,7 @@ int SteamAudioStreamPlayback::process_tail_block(GlobalSteamAudioState *gs, Loca
 		IPLAmbisonicsDecodeEffectParams refl_dec_params = dec_params;
 		refl_dec_params.order = ls->last_refl_order;
 		iplAmbisonicsDecodeEffectApply(ls->fx.refl_dec, &refl_dec_params, &ls->bufs.refl_ambi, &ls->bufs.refl_out);
-		scale_buffer(ls->bufs.refl_out, reflection_send(ls));
+		scale_buffer(ls->bufs.refl_out, reflection_send(ls, direct_now));
 		iplAudioBufferMix(gs->ctx, &ls->bufs.refl_out, &ls->bufs.out);
 	}
 

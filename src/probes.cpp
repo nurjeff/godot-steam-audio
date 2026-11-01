@@ -35,6 +35,10 @@ void SteamAudioProbeBatch::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_height", "value"), &SteamAudioProbeBatch::set_height);
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "height", PROPERTY_HINT_RANGE, "0.0,10.0,0.1,or_greater"), "set_height", "get_height");
 
+	ClassDB::bind_method(D_METHOD("get_influence_scale"), &SteamAudioProbeBatch::get_influence_scale);
+	ClassDB::bind_method(D_METHOD("set_influence_scale", "value"), &SteamAudioProbeBatch::set_influence_scale);
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "influence_scale", PROPERTY_HINT_RANGE, "1.0,3.0,0.05"), "set_influence_scale", "get_influence_scale");
+
 	ClassDB::bind_method(D_METHOD("get_data_path"), &SteamAudioProbeBatch::get_data_path);
 	ClassDB::bind_method(D_METHOD("set_data_path", "value"), &SteamAudioProbeBatch::set_data_path);
 	ADD_PROPERTY(PropertyInfo(Variant::STRING, "data_path", PROPERTY_HINT_FILE, "*.probes"), "set_data_path", "get_data_path");
@@ -219,7 +223,16 @@ bool SteamAudioProbeBatch::bake_internal() {
 		restore_dynamic_geometry();
 		return false;
 	}
-	iplProbeBatchAddProbeArray(batch, probes);
+	// Steam Audio gives each probe a reach of exactly one spacing. A point outside every probe's
+	// reach gets no paths and no baked reverb, and with one layer of probes at a fixed height that
+	// band is narrow: a source low to the floor, or inside a piano whose lid lifts the probes above
+	// it, fell outside. Probes are also dropped when the point cannot see them, so reaching further
+	// cannot route sound through walls.
+	for (int i = 0; i < probe_count; i++) {
+		IPLSphere probe = iplProbeArrayGetProbe(probes, i);
+		probe.radius = spacing * std::max(influence_scale, 1.0f);
+		iplProbeBatchAddProbe(batch, probe);
+	}
 	iplProbeArrayRelease(&probes);
 	iplProbeBatchCommit(batch);
 

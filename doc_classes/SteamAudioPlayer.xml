@@ -23,13 +23,19 @@
 		<method name="is_path_active">
 			<return type="bool" />
 			<description>
-				Whether the simulation is currently carrying this source to the listener along a path. False wherever there is line of sight, or no route at all.
+				Whether the simulation found a way from this source to the listener. With the source in sight that is the straight line itself; the mix only lets a path in as far as the direct sound is occluded. False when no route exists, including when the source or the listener is outside every probe.
+			</description>
+		</method>
+		<method name="get_path_eq">
+			<return type="Vector3" />
+			<description>
+				The low, mid and high band gains of the current routes: what bending around corners costs them, from 1 (straight) down. Applied on top of [method get_path_level].
 			</description>
 		</method>
 		<method name="get_path_level">
 			<return type="float" />
 			<description>
-				How much energy the current path carries, as the magnitude of its ambisonic coefficients. Zero when there is no route.
+				The summed gain of the routes found, each the distance falloff of its own length ([code]1 / length[/code], with the source's minimum attenuation distance). Zero when there is no route. The mix sends it in scaled by how occluded the direct sound is.
 			</description>
 		</method>
 		<method name="get_inner_stream">

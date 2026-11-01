@@ -136,7 +136,7 @@ void SteamAudioDynamicGeometry::destroy_geometry() {
 		return;
 	}
 	if (mesh != nullptr) {
-		iplInstancedMeshRelease(&mesh);
+		SteamAudioServer::get_singleton()->release_instanced_mesh(mesh);
 		mesh = nullptr;
 	}
 	if (sub_scene != nullptr) {
@@ -155,6 +155,7 @@ void SteamAudioDynamicGeometry::register_geometry() {
 	// The sub-scene holds the mesh in local space, so the instance carries the whole transform.
 	// Setting it here as well keeps the first frame from placing the mesh at the origin.
 	IPLInstancedMeshSettings mesh_cfg{ sub_scene, ipl_matrix_from(get_global_transform()) };
+	SteamAudioServer::get_singleton()->before_mesh_create();
 	IPLerror err = iplInstancedMeshCreate(gs->scene, &mesh_cfg, &mesh);
 	handleErr(err);
 

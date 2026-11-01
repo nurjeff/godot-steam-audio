@@ -80,6 +80,7 @@ private:
 	bool has_warned_attenuation = false;
 
 	void init_local_state();
+	void prepare_local_state();
 
 protected:
 	static void _bind_methods();
@@ -164,6 +165,7 @@ public:
 	// Whether the simulation found a route to the listener this frame, and how much energy it
 	// carries. Read-only; the point is to be able to see pathing working.
 	bool is_path_active();
+	Vector3 get_path_eq();
 	float get_path_level();
 	// What the simulation last computed for the direct path, so the shape of an occlusion
 	// transition can be seen rather than guessed at.

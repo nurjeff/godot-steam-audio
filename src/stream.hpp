@@ -62,7 +62,15 @@ private:
 	int tail_blocks = 0;
 	int tail_drain = 2;
 	PackedVector2Array scratch;
+	// This block's copy of what tick() last wrote, so the audio thread never reads it mid-update.
+	// The tail keeps using the last one.
+	IPLDirectEffectParams direct_now{};
+	IPLVector3 direction_now{ 0.0f, 0.0f, -1.0f };
+	bool path_was_on = false;
+	// The path's direction in the listener's space, kept for its tail.
+	IPLVector3 path_direction_now{ 0.0f, 0.0f, -1.0f };
 
+	void snapshot(LocalSteamAudioState *ls);
 	int process_block(GlobalSteamAudioState *gs, LocalSteamAudioState *ls, float rate_scale);
 	int process_tail_block(GlobalSteamAudioState *gs, LocalSteamAudioState *ls);
 

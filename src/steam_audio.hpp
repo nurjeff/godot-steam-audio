@@ -41,7 +41,9 @@ struct GlobalSteamAudioState {
 	IPLAmbisonicsDecodeEffect ambi_dec_effect = nullptr;
 	IPLSimulationSettings sim_cfg{};
 	IPLSimulator sim = nullptr;
+	// Written by tick(), read by the audio thread for decoding: copy it under listener_mux.
 	IPLCoordinateSpace3 listener_coords{};
+	std::mutex listener_mux;
 	std::mutex refl_ir_lock;
 };
 
@@ -105,8 +107,12 @@ struct SteamAudioEffects {
 	IPLBinauralEffect binaural;
 	IPLReflectionEffect refl;
 	IPLAmbisonicsDecodeEffect refl_dec;
-	IPLPathEffect path;
-	IPLAmbisonicsDecodeEffect path_dec;
+	// A path renders as a point from the direction it arrives from, like the direct sound: its EQ
+	// and gain through a mono direct effect, then the HRTF. Decoding it from first-order
+	// ambisonics took 6 to 15 dB off above 1 kHz, the band that says left from right, and the
+	// reflections' treble then decided where an occluded source seemed to be.
+	IPLDirectEffect path_eq;
+	IPLBinauralEffect path_binaural;
 };
 
 struct LocalSteamAudioBuffers {
@@ -115,17 +121,18 @@ struct LocalSteamAudioBuffers {
 	IPLAudioBuffer mono;
 	IPLAudioBuffer refl_ambi;
 	IPLAudioBuffer refl_out;
-	IPLAudioBuffer path_ambi;
+	IPLAudioBuffer path_mono;
 	IPLAudioBuffer path_out;
 	IPLAudioBuffer out;
 };
 
 struct LocalSteamAudioState {
 	SteamAudioSource src;
-	// From the listener to the source, in the listener's own space: what the HRTF takes. Written by
-	// tick(), read by the audio thread, which normalizes it again in case it reads half an update.
+	// From the listener to the source, in the listener's own space: what the HRTF takes. It and
+	// direct_outputs are written by tick() and copied by the audio thread, both under direct_mux.
 	IPLVector3 hrtf_direction{ 0.0f, 0.0f, -1.0f };
 	IPLDirectEffectParams direct_outputs{ {} };
+	std::mutex direct_mux;
 	IPLReflectionEffectParams refl_outputs{ {} };
 	LocalSteamAudioBuffers bufs;
 	SteamAudioEffects fx;
@@ -141,6 +148,18 @@ struct LocalSteamAudioState {
 	std::atomic<bool> path_active{ false };
 	// Whether the simulator still has pathing inputs for this source. Game thread only.
 	bool path_in_sim = false;
+	// The coefficients last read for it, to tell a fresh result from one Steam Audio kept.
+	std::vector<float> path_last;
+	// The same for reflections and direct sound. The simulator keeps a source's last inputs, so one
+	// that played once would otherwise be traced, and count against max_reflection_sources, for good.
+	bool refl_in_sim = false;
+	bool direct_in_sim = false;
+	// What this tick found, game thread only: whether the source plays within its max_distance,
+	// where it is, how far from the listener, and its direction in the listener's space.
+	bool sim_audible = false;
+	IPLCoordinateSpace3 sim_coords{};
+	float sim_distance = 0.0f;
+	IPLVector3 sim_direction{ 0.0f, 0.0f, -1.0f };
 	// Ambisonic order of the last reflection block, so its tail is decoded the same way.
 	int last_refl_order = 0;
 	std::mutex path_mux;

@@ -22,6 +22,7 @@ private:
 	Vector3 size{ 30.0f, 10.0f, 30.0f };
 	float spacing = 3.0f;
 	float height = 1.5f;
+	float influence_scale = 1.5f;
 	String data_path;
 	bool prepare_on_ready = true;
 	bool save_after_bake = false;
@@ -80,6 +81,8 @@ public:
 	void set_spacing(float p_spacing) { spacing = p_spacing; }
 	float get_height() const { return height; }
 	void set_height(float p_height) { height = p_height; }
+	float get_influence_scale() const { return influence_scale; }
+	void set_influence_scale(float p_scale) { influence_scale = p_scale; }
 	String get_data_path() const { return data_path; }
 	void set_data_path(String p_data_path) { data_path = p_data_path; }
 	bool is_prepare_on_ready() const { return prepare_on_ready; }
