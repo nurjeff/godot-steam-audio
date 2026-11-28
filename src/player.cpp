@@ -1,5 +1,6 @@
 #include "player.hpp"
 #include "config.hpp"
+#include "godot_cpp/classes/audio_server.hpp"
 #include "godot_cpp/classes/engine.hpp"
 #include "godot_cpp/core/object.hpp"
 #include "godot_cpp/variant/utility_functions.hpp"
@@ -66,6 +67,7 @@ void SteamAudioPlayer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_path_vis_range"), &SteamAudioPlayer::get_path_vis_range);
 	ClassDB::bind_method(D_METHOD("set_path_vis_range", "p_v"), &SteamAudioPlayer::set_path_vis_range);
 	ClassDB::bind_method(D_METHOD("is_path_active"), &SteamAudioPlayer::is_path_active);
+	ClassDB::bind_method(D_METHOD("is_reflection_active"), &SteamAudioPlayer::is_reflection_active);
 	ClassDB::bind_method(D_METHOD("get_path_eq"), &SteamAudioPlayer::get_path_eq);
 	ClassDB::bind_method(D_METHOD("get_path_level"), &SteamAudioPlayer::get_path_level);
 	ClassDB::bind_method(D_METHOD("get_occlusion_level"), &SteamAudioPlayer::get_occlusion_level);
@@ -321,7 +323,7 @@ void SteamAudioPlayer::ready_internal() {
 	}
 	// Godot dampens 3D audio above 5 kHz by default, which sits on top of everything Steam
 	// Audio renders and just sounds muffled. Air absorption is Steam Audio's job.
-	set_attenuation_filter_cutoff_hz(20500.0f);
+	set_attenuation_filter_cutoff_hz(max_filter_cutoff());
 
 	if (Engine::get_singleton()->is_editor_hint()) {
 		return;
@@ -353,7 +355,29 @@ void SteamAudioPlayer::ready_internal() {
 	}
 }
 
+// A cutoff at or above Nyquist turns Godot's 3D filter into NaNs, which silence the whole bus
+// (16 and 22 kHz devices, e.g. Bluetooth headsets). 20.5 kHz is this fraction of 44.1 kHz.
+float SteamAudioPlayer::max_filter_cutoff() {
+	return std::min(20500.0f, 0.465f * float(AudioServer::get_singleton()->get_mix_rate()));
+}
+
 void SteamAudioPlayer::process_internal(double delta) {
+	// Every frame: the device, and its rate, can change mid-session.
+	const float cutoff = max_filter_cutoff();
+	if (get_attenuation_filter_cutoff_hz() > cutoff) {
+		set_attenuation_filter_cutoff_hz(cutoff);
+	}
+	if (SteamAudioServer::get_singleton()->is_unavailable()) {
+		// The stream plays dry, so Godot's own panning and distance curve come back.
+		if (!has_fallen_back) {
+			has_fallen_back = true;
+			set_panning_strength(1.0f);
+			if (cfg.is_dist_attn_on && get_attenuation_model() == ATTENUATION_DISABLED) {
+				set_attenuation_model(ATTENUATION_INVERSE_DISTANCE);
+			}
+		}
+		return;
+	}
 	if (get_panning_strength() > 0.0f) {
 		// Godot defaults this to 1.0 and Steam Audio does its own panning, so this is simply
 		// taken over rather than reported: warning about it fired on every untouched node.
@@ -512,6 +536,11 @@ Vector3 SteamAudioPlayer::get_path_eq() {
 
 bool SteamAudioPlayer::is_path_active() {
 	return is_local_state_init.load() && local_state.path_active.load();
+}
+
+// Whether the source holds a reflection slot and its reverb is fresh.
+bool SteamAudioPlayer::is_reflection_active() {
+	return is_local_state_init.load() && local_state.refl_in_range.load();
 }
 
 float SteamAudioPlayer::get_occlusion_level() {

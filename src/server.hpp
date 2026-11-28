@@ -26,7 +26,7 @@ private:
 
 	std::atomic<bool> is_global_state_init;
 	// Set once initialization has failed, so it is reported once instead of retried every frame.
-	bool init_failed = false;
+	std::atomic<bool> init_failed{ false };
 	std::atomic<bool> is_refl_thread_processing;
 	std::atomic<bool> is_running;
 	std::atomic<bool> local_states_have_changed;
@@ -91,7 +91,7 @@ private:
 	Ref<Thread> refl_thread;
 	// For get_stats(): the last duration of each piece in milliseconds, written by the thread doing it.
 	std::atomic<float> stat_tick_ms{ 0.0f }, stat_direct_ms{ 0.0f }, stat_pathing_ms{ 0.0f }, stat_refl_ms{ 0.0f };
-	std::atomic<int> stat_direct_srcs{ 0 }, stat_path_srcs{ 0 }, stat_refl_srcs{ 0 }, stat_refl_passes{ 0 };
+	std::atomic<int> stat_direct_srcs{ 0 }, stat_path_srcs{ 0 }, stat_refl_srcs{ 0 }, stat_refl_passes{ 0 }, stat_refl_candidates{ 0 };
 	std::atomic<float> stat_source_init_ms{ 0.0f };
 
 protected:
@@ -103,6 +103,8 @@ public:
 
 	static SteamAudioServer *get_singleton();
 	GlobalSteamAudioState *get_global_state(bool should_init = true);
+	// Init failed: players fall back to Godot's own 3D audio.
+	bool is_unavailable() const { return init_failed.load(); }
 
 	void add_listener(SteamAudioListener *listener);
 	void add_local_state(LocalSteamAudioState *ls);

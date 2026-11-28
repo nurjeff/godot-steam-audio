@@ -3,6 +3,7 @@
 #include "godot_cpp/classes/engine.hpp"
 #include "godot_cpp/classes/file_access.hpp"
 #include "godot_cpp/classes/project_settings.hpp"
+#include "godot_cpp/classes/time.hpp"
 #include "godot_cpp/core/class_db.hpp"
 #include "godot_cpp/core/memory.hpp"
 #include "godot_cpp/variant/callable_method_pointer.hpp"
@@ -48,6 +49,28 @@ static void clear_direct_inputs(LocalSteamAudioState *ls) {
 	IPLSimulationInputs inputs{};
 	iplSourceSetInputs(ls->src.src, IPL_SIMULATIONFLAGS_DIRECT, &inputs);
 	ls->direct_in_sim = false;
+}
+
+// Steam Audio traces transmission along the one line to the source's centre (direct_simulator.cpp)
+// and reports full transmission once nothing is on it, however much of the source the volumetric
+// occlusion still finds hidden. The direct sound is occlusion + (1 - occlusion) * transmission, so
+// it jumped from muffled to clear in one tick wherever that line crossed an edge: a stair rail, a
+// floor's lip, a door frame. The hidden part keeps what the last occluder on the line let through
+// until all of the source is in view.
+static void hold_transmission(LocalSteamAudioState *ls, IPLDirectEffectParams &direct) {
+	bool line_clear = true;
+	for (int i = 0; i < IPL_NUM_BANDS; i++) {
+		line_clear = line_clear && direct.transmission[i] >= 1.0f;
+	}
+	if (!line_clear) {
+		for (int i = 0; i < IPL_NUM_BANDS; i++) {
+			ls->held_transmission[i] = direct.transmission[i];
+		}
+	} else if (direct.occlusion < 1.0f) {
+		for (int i = 0; i < IPL_NUM_BANDS; i++) {
+			direct.transmission[i] = ls->held_transmission[i];
+		}
+	}
 }
 
 void SteamAudioServer::tick() {
@@ -163,6 +186,9 @@ void SteamAudioServer::tick() {
 		}
 		IPLSimulationOutputs outputs{};
 		iplSourceGetOutputs(ls->src.src, IPL_SIMULATIONFLAGS_DIRECT, &outputs);
+		if (ls->cfg.is_occlusion_on) {
+			hold_transmission(ls, outputs.direct);
+		}
 		std::lock_guard<std::mutex> lock(ls->direct_mux);
 		ls->direct_outputs = outputs.direct;
 		ls->hrtf_direction = ls->sim_direction;
@@ -246,16 +272,25 @@ void SteamAudioServer::harvest_reflections() {
 
 // Worker idle. The simulator only has room for max_reflection_sources, so the nearest get it.
 // Sources already in get a 10% head start, so two at about the same distance do not trade the
-// slot every pass and cut each other's reverb in and out.
+// slot every pass and cut each other's reverb in and out, and one that just won a slot keeps it
+// for refl_slot_hold_ms: the player's own footsteps, always nearest, took the slots of the sources
+// around them on every step.
 int SteamAudioServer::set_reflection_inputs() {
+	constexpr uint64_t refl_slot_hold_ms = 1500;
+	const uint64_t now = Time::get_singleton()->get_ticks_msec();
 	refl_candidates.clear();
 	for (auto ls : local_states) {
 		if (ls->sim_audible && ls->cfg.is_reflection_on && ls->sim_distance <= ls->cfg.max_refl_dist) {
-			refl_candidates.emplace_back(ls->sim_distance * (ls->refl_in_sim ? 0.9f : 1.0f), ls);
+			float rank = ls->sim_distance;
+			if (ls->refl_in_sim) {
+				rank = now - ls->refl_slot_since < refl_slot_hold_ms ? -1.0f : rank * 0.9f;
+			}
+			refl_candidates.emplace_back(rank, ls);
 		} else {
 			clear_reflection_inputs(ls);
 		}
 	}
+	stat_refl_candidates.store(int(refl_candidates.size()));
 	const size_t room = size_t(std::max(SteamAudioConfig::max_num_refl_srcs, 0));
 	if (refl_candidates.size() > room) {
 		std::sort(refl_candidates.begin(), refl_candidates.end(),
@@ -284,6 +319,9 @@ int SteamAudioServer::set_reflection_inputs() {
 			inputs.bakedDataIdentifier.variation = IPL_BAKEDDATAVARIATION_REVERB;
 		}
 		iplSourceSetInputs(ls->src.src, IPL_SIMULATIONFLAGS_REFLECTIONS, &inputs);
+		if (!ls->refl_in_sim) {
+			ls->refl_slot_since = now;
+		}
 		ls->refl_in_sim = true;
 	}
 	return int(refl_candidates.size());
@@ -906,6 +944,7 @@ Dictionary SteamAudioServer::get_stats() const {
 	stats["direct_sources"] = direct;
 	stats["pathing_sources"] = stat_path_srcs.load();
 	stats["reflection_sources"] = stat_refl_srcs.load();
+	stats["reflection_candidates"] = stat_refl_candidates.load();
 	stats["sources"] = int(local_states.size());
 	stats["static_meshes"] = num_static_meshes;
 	stats["dynamic_meshes"] = int(dynamic_meshes.size());

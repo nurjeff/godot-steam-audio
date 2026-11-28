@@ -154,6 +154,11 @@ struct LocalSteamAudioState {
 	// that played once would otherwise be traced, and count against max_reflection_sources, for good.
 	bool refl_in_sim = false;
 	bool direct_in_sim = false;
+	// When the source last won a reflection slot (Time ticks, ms), so it keeps it for a moment.
+	uint64_t refl_slot_since = 0;
+	// What the occluders let through the last time the line to the source hit one (see tick()).
+	// Until then, Steam Audio's generic material.
+	float held_transmission[IPL_NUM_BANDS] = { 0.1f, 0.05f, 0.03f };
 	// What this tick found, game thread only: whether the source plays within its max_distance,
 	// where it is, how far from the listener, and its direction in the listener's space.
 	bool sim_audible = false;

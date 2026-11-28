@@ -49,10 +49,14 @@ private:
 
 	std::atomic<bool> is_active{false};
 
-	// Steam Audio needs exactly frameSize samples per call, Godot asks for whatever it likes.
+	// Steam Audio renders exactly frameSize samples per call at its own rate, Godot asks for whatever
+	// it likes at the device's. Rendered blocks queue up and are read at a fractional position, with
+	// one frame kept before it for the interpolation; at equal rates the read lands on whole frames.
 	std::vector<AudioFrame> pending;
-	int pending_pos = 0;
-	int pending_len = 0;
+	std::vector<AudioFrame> queue;
+	double queue_pos = 1.0;
+	bool queue_flushed = false;
+	void reset_queue();
 	bool source_done = false;
 	// Once the source runs out, the effects keep ringing for as long as their impulse responses
 	// last. Cutting there is what makes a sound stop dead in a cathedral.
@@ -69,8 +73,22 @@ private:
 	bool path_was_on = false;
 	// The path's direction in the listener's space, kept for its tail.
 	IPLVector3 path_direction_now{ 0.0f, 0.0f, -1.0f };
+	// Simulation results arrive once a tick and some of them jump: an edge crossed, a route found
+	// or lost, a reflection slot won or lost. The mix eases toward them, so a jump plays as a short
+	// fade instead of a cut. A sound that (re)starts takes them as they are.
+	bool eased = false;
+	float eased_occlusion = 1.0f;
+	float eased_transmission[IPL_NUM_BANDS] = { 1.0f, 1.0f, 1.0f };
+	float eased_path_sh[4] = {};
+	float eased_path_eq[IPL_NUM_BANDS] = {};
+	int eased_path_count = 0;
+	float path_gain = 0.0f;
+	float refl_gain = 0.0f;
+	bool refl_was_on = false;
 
 	void snapshot(LocalSteamAudioState *ls);
+	void ease_direct(float ease);
+	int32_t mix_dry(AudioFrame *buffer, float rate_scale, int32_t frames);
 	int process_block(GlobalSteamAudioState *gs, LocalSteamAudioState *ls, float rate_scale);
 	int process_tail_block(GlobalSteamAudioState *gs, LocalSteamAudioState *ls);
 

@@ -15,6 +15,13 @@ IPLAudioSettings create_audio_cfg() {
 	if (sample_rate <= 0) {
 		sample_rate = ProjectSettings::get_singleton()->get_setting("audio/driver/mix_rate");
 	}
+	// The default HRTF only comes in these two rates, and any other failed the whole init. The
+	// playbacks resample to the device instead (96 kHz DACs, 16 kHz Bluetooth headsets).
+	if (sample_rate != 44100 && sample_rate != 48000) {
+		SteamAudio::log(SteamAudio::log_info,
+				vformat("The output device runs at %d Hz; Steam Audio renders at 48000 Hz and is resampled to it.", sample_rate).utf8().get_data());
+		sample_rate = 48000;
+	}
 	int output_latency = ProjectSettings::get_singleton()->get_setting("audio/driver/output_latency");
 	int frame_size = closest_power_of_2(output_latency * sample_rate / 1000);
 	return IPLAudioSettings{ sample_rate, int(frame_size) };

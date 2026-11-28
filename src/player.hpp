@@ -78,9 +78,11 @@ private:
 	std::atomic<bool> can_load_local_state;
 	std::atomic<bool> cfg_dirty{false};
 	bool has_warned_attenuation = false;
+	bool has_fallen_back = false;
 
 	void init_local_state();
 	void prepare_local_state();
+	static float max_filter_cutoff();
 
 protected:
 	static void _bind_methods();
@@ -165,6 +167,7 @@ public:
 	// Whether the simulation found a route to the listener this frame, and how much energy it
 	// carries. Read-only; the point is to be able to see pathing working.
 	bool is_path_active();
+	bool is_reflection_active();
 	Vector3 get_path_eq();
 	float get_path_level();
 	// What the simulation last computed for the direct path, so the shape of an occlusion

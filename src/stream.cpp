@@ -1,5 +1,6 @@
 #include "stream.hpp"
 #include "config.hpp"
+#include "godot_cpp/classes/audio_server.hpp"
 #include "godot_cpp/classes/engine.hpp"
 #include "godot_cpp/core/class_db.hpp"
 #include "godot_cpp/variant/packed_vector2_array.hpp"
@@ -35,6 +36,7 @@ std::mutex SteamAudioStreamPlayback::live_mux;
 std::unordered_set<SteamAudioStreamPlayback *> SteamAudioStreamPlayback::live;
 
 SteamAudioStreamPlayback::SteamAudioStreamPlayback() {
+	reset_queue();
 	std::lock_guard<std::mutex> lock(live_mux);
 	live.insert(this);
 }
@@ -58,6 +60,27 @@ static void fill_silence(AudioFrame *buffer, int32_t from, int32_t to) {
 		buffer[i].left = 0.0f;
 		buffer[i].right = 0.0f;
 	}
+}
+
+static AudioFrame silent_frame() {
+	AudioFrame frame;
+	frame.left = 0.0f;
+	frame.right = 0.0f;
+	return frame;
+}
+
+// Four-point Hermite, as Godot's own resampler; t == 0 gives y1 exactly.
+static float hermite(float y0, float y1, float y2, float y3, float t) {
+	const float c1 = 0.5f * (y2 - y0);
+	const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+	const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+	return ((c3 * t + c2) * t + c1) * t + y1;
+}
+
+void SteamAudioStreamPlayback::reset_queue() {
+	queue.assign(1, silent_frame());
+	queue_pos = 1.0;
+	queue_flushed = false;
 }
 
 // Baked reverb is the response of the room the listener is standing in, looked up at the
@@ -182,6 +205,9 @@ int32_t SteamAudioStreamPlayback::_mix(AudioFrame *buffer, float rate_scale, int
 
 	auto gs = SteamAudioServer::get_singleton()->get_global_state(false);
 	if (gs == nullptr) {
+		if (SteamAudioServer::get_singleton()->is_unavailable()) {
+			return mix_dry(buffer, rate_scale, frames);
+		}
 		fill_silence(buffer, 0, frames);
 		return frames;
 	}
@@ -199,31 +225,96 @@ int32_t SteamAudioStreamPlayback::_mix(AudioFrame *buffer, float rate_scale, int
 		return frames;
 	}
 
+	// Read live: Windows can move the game to another device, and another rate, mid-session.
+	const double device_rate = AudioServer::get_singleton()->get_mix_rate();
+	const double render_rate = gs->audio_cfg.samplingRate;
+	const double step = device_rate > 0.0 ? render_rate / device_rate : 1.0;
+	// Inner playbacks resample to the device rate on their own, so they are asked for Steam Audio's.
+	const float inner_scale = float(rate_scale / step);
+
 	int32_t written = 0;
 	while (written < frames) {
-		if (pending_pos >= pending_len) {
-			pending_len = process_block(gs, ls, rate_scale);
-			pending_pos = 0;
-			if (pending_len <= 0) {
+		const int i = int(queue_pos);
+		if (i + 2 >= int(queue.size())) {
+			if (queue_flushed) {
 				break;
 			}
+			const int got = process_block(gs, ls, inner_scale);
+			if (got > 0) {
+				queue.insert(queue.end(), pending.begin(), pending.begin() + got);
+			} else {
+				// Two silent frames to interpolate the last real ones out against.
+				queue.resize(queue.size() + 2, silent_frame());
+				queue_flushed = true;
+			}
+			continue;
 		}
-		int32_t take = std::min(frames - written, pending_len - pending_pos);
-		for (int32_t i = 0; i < take; i++) {
-			buffer[written + i] = pending[pending_pos + i];
-		}
-		written += take;
-		pending_pos += take;
+		const float t = float(queue_pos - i);
+		buffer[written].left = hermite(queue[i - 1].left, queue[i].left, queue[i + 1].left, queue[i + 2].left, t);
+		buffer[written].right = hermite(queue[i - 1].right, queue[i].right, queue[i + 1].right, queue[i + 2].right, t);
+		written++;
+		queue_pos += step;
+	}
+	// Downsampling can step past the end; only what exists is dropped, so the position still
+	// counts from the first frame kept.
+	const int consumed = std::min(int(queue_pos) - 1, int(queue.size()));
+	if (consumed > 0) {
+		queue.erase(queue.begin(), queue.begin() + consumed);
+		queue_pos -= consumed;
 	}
 
 	fill_silence(buffer, written, frames);
 	return written > 0 ? written : 0;
 }
 
+// Steam Audio failed to start on this machine: the source plays as it is, and the player has
+// handed panning and distance back to Godot.
+int32_t SteamAudioStreamPlayback::mix_dry(AudioFrame *buffer, float rate_scale, int32_t frames) {
+	std::lock_guard<std::mutex> lock(mux);
+	if (stream_playback.is_null() || tail_requested.load()) {
+		fill_silence(buffer, 0, frames);
+		return stream_playback.is_null() ? frames : 0;
+	}
+	scratch = stream_playback->mix_audio(rate_scale, frames);
+	const int got = std::min(int(scratch.size()), int(frames));
+	const Vector2 *src = scratch.ptr();
+	for (int i = 0; i < got; i++) {
+		buffer[i].left = src[i].x;
+		buffer[i].right = src[i].y;
+	}
+	fill_silence(buffer, got, frames);
+	return got;
+}
+
 void SteamAudioStreamPlayback::snapshot(LocalSteamAudioState *ls) {
 	std::lock_guard<std::mutex> lock(ls->direct_mux);
 	direct_now = ls->direct_outputs;
 	direction_now = ls->hrtf_direction;
+}
+
+// How fast the mix follows the simulation (see eased in the header). Steam Audio eases the
+// direct effect's overall gain over a few blocks on its own, but swaps its EQ within one, so a
+// source going behind a wall changed its colour at once.
+constexpr float kOcclusionEaseSeconds = 0.06f;
+constexpr float kPathEaseSeconds = 0.08f;
+constexpr float kPathFadeSeconds = 0.15f;
+constexpr float kReflectionFadeSeconds = 0.25f;
+
+static float ease_factor(float block_seconds, float seconds) {
+	return 1.0f - std::exp(-block_seconds / seconds);
+}
+
+static float step_toward(float value, float target, float step) {
+	return value < target ? std::min(target, value + step) : std::max(target, value - step);
+}
+
+void SteamAudioStreamPlayback::ease_direct(float ease) {
+	eased_occlusion += ease * (direct_now.occlusion - eased_occlusion);
+	direct_now.occlusion = eased_occlusion;
+	for (int i = 0; i < IPL_NUM_BANDS; i++) {
+		eased_transmission[i] += ease * (direct_now.transmission[i] - eased_transmission[i]);
+		direct_now.transmission[i] = eased_transmission[i];
+	}
 }
 
 // Runs one fixed-size Steam Audio block. Returns how many frames of it are valid.
@@ -262,6 +353,10 @@ int SteamAudioStreamPlayback::process_block(GlobalSteamAudioState *gs, LocalStea
 	}
 
 	snapshot(ls);
+	const float block_seconds = float(block) / float(gs->audio_cfg.samplingRate);
+	const bool snap = !eased;
+	eased = true;
+	ease_direct(snap ? 1.0f : ease_factor(block_seconds, kOcclusionEaseSeconds));
 	if (ls->cfg.is_air_absorp_on) {
 		direct_now.flags = static_cast<IPLDirectEffectFlags>(
 				direct_now.flags |
@@ -314,8 +409,18 @@ int SteamAudioStreamPlayback::process_block(GlobalSteamAudioState *gs, LocalStea
 	// CPU and freeze the reverb in place.
 	const IPLReflectionEffectType refl_type = effective_reflection_type(ls->cfg, SteamAudioConfig::reflection_type);
 	const bool needs_ir = refl_type != IPL_REFLECTIONEFFECTTYPE_PARAMETRIC;
-	const bool wants_paths = ls->cfg.is_pathing_on && ls->path_active.load();
-	const bool wants_refl = ls->cfg.is_reflection_on && ls->refl_in_range.load();
+	// A route that goes, or a reflection slot that goes, fades out on what it last had; one that
+	// comes fades in.
+	const bool route = ls->cfg.is_pathing_on && ls->path_active.load();
+	const bool slot = ls->cfg.is_reflection_on && ls->refl_in_range.load();
+	if (snap) {
+		path_gain = route ? 1.0f : 0.0f;
+		refl_gain = slot ? 1.0f : 0.0f;
+	}
+	path_gain = step_toward(path_gain, route ? 1.0f : 0.0f, block_seconds / kPathFadeSeconds);
+	refl_gain = step_toward(refl_gain, slot ? 1.0f : 0.0f, block_seconds / kReflectionFadeSeconds);
+	const bool wants_paths = ls->cfg.is_pathing_on && path_gain > 0.0f;
+	const bool wants_refl = ls->cfg.is_reflection_on && refl_gain > 0.0f;
 	if (wants_paths || wants_refl) {
 		iplAudioBufferDownmix(gs->ctx, &ls->bufs.in, &ls->bufs.mono);
 	}
@@ -325,8 +430,7 @@ int SteamAudioStreamPlayback::process_block(GlobalSteamAudioState *gs, LocalStea
 		iplDirectEffectReset(ls->fx.path_eq);
 		iplBinauralEffectReset(ls->fx.path_binaural);
 	}
-	path_was_on = wants_paths;
-	if (wants_paths) {
+	if (route) {
 		// Copied off the shared vector so the game thread can keep writing into it.
 		float sh[4] = {};
 		float eq[IPL_NUM_BANDS] = {};
@@ -341,13 +445,33 @@ int SteamAudioStreamPlayback::process_block(GlobalSteamAudioState *gs, LocalStea
 				sh[i] = ls->path_sh[i];
 			}
 		}
-		path_direction_now = render_path(gs, ls, sh, count, eq, path_send(ls, direct_now), dec_params.orientation, direction_now);
+		// A route switch (another probe nearest, another way round) moves the paths' level,
+		// direction and colour at once.
+		const float ease = path_was_on ? ease_factor(block_seconds, kPathEaseSeconds) : 1.0f;
+		for (int i = 0; i < 4; i++) {
+			eased_path_sh[i] += ease * (sh[i] - eased_path_sh[i]);
+		}
+		for (int i = 0; i < IPL_NUM_BANDS; i++) {
+			eased_path_eq[i] += ease * (eq[i] - eased_path_eq[i]);
+		}
+		eased_path_count = count;
+	}
+	path_was_on = wants_paths;
+	if (wants_paths) {
+		path_direction_now = render_path(gs, ls, eased_path_sh, eased_path_count, eased_path_eq,
+				path_send(ls, direct_now) * path_gain, dec_params.orientation, direction_now);
 		iplAudioBufferMix(gs->ctx, &ls->bufs.path_out, &ls->bufs.out);
 	}
 
 	gs->refl_ir_lock.lock();
 	const bool have_ir = ls->refl_outputs.ir != nullptr && ls->refl_outputs.irSize > 0 && ls->refl_outputs.numChannels > 0;
-	if (wants_refl && (!needs_ir || have_ir)) {
+	const bool render_refl = wants_refl && (!needs_ir || have_ir);
+	if (render_refl && !refl_was_on) {
+		// What the convolution still holds is from the last time this source had a slot.
+		iplReflectionEffectReset(ls->fx.refl);
+	}
+	refl_was_on = render_refl;
+	if (render_refl) {
 		// numChannels and irSize describe the impulse response the simulator actually produced,
 		// from the listener's reflection order and duration. Substituting the source's own
 		// settings here convolved past the end of it whenever the two disagreed.
@@ -368,7 +492,7 @@ int SteamAudioStreamPlayback::process_block(GlobalSteamAudioState *gs, LocalStea
 		iplAmbisonicsDecodeEffectApply(
 				ls->fx.refl_dec, &refl_dec_params,
 				&ls->bufs.refl_ambi, &ls->bufs.refl_out);
-		scale_buffer(ls->bufs.refl_out, reflection_send(ls, direct_now));
+		scale_buffer(ls->bufs.refl_out, reflection_send(ls, direct_now) * refl_gain);
 		iplAudioBufferMix(gs->ctx, &ls->bufs.refl_out, &ls->bufs.out);
 	}
 	gs->refl_ir_lock.unlock();
@@ -430,14 +554,14 @@ int SteamAudioStreamPlayback::process_tail_block(GlobalSteamAudioState *gs, Loca
 		iplAudioBufferMix(gs->ctx, &ls->bufs.path_out, &ls->bufs.out);
 	}
 
-	if (ls->cfg.is_reflection_on) {
+	if (ls->cfg.is_reflection_on && refl_was_on) {
 		if (iplReflectionEffectGetTail(ls->fx.refl, &ls->bufs.refl_ambi, nullptr) == IPL_AUDIOEFFECTSTATE_TAILREMAINING) {
 			remaining = true;
 		}
 		IPLAmbisonicsDecodeEffectParams refl_dec_params = dec_params;
 		refl_dec_params.order = ls->last_refl_order;
 		iplAmbisonicsDecodeEffectApply(ls->fx.refl_dec, &refl_dec_params, &ls->bufs.refl_ambi, &ls->bufs.refl_out);
-		scale_buffer(ls->bufs.refl_out, reflection_send(ls, direct_now));
+		scale_buffer(ls->bufs.refl_out, reflection_send(ls, direct_now) * refl_gain);
 		iplAudioBufferMix(gs->ctx, &ls->bufs.refl_out, &ls->bufs.out);
 	}
 
@@ -479,12 +603,12 @@ void SteamAudioStreamPlayback::restart(const Ref<AudioStream> &p_stream, float p
 		std::lock_guard<std::mutex> lock(mux);
 		std::swap(stream, old_stream);
 		std::swap(stream_playback, playback);
-		pending_pos = 0;
-		pending_len = 0;
+		reset_queue();
 		source_done = false;
 		tail_active = false;
 		tail_done = false;
 		tail_requested.store(false);
+		eased = false;
 	}
 	// The previous stream and playback are dropped here, outside the lock.
 }
