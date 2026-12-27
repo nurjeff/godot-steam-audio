@@ -135,4 +135,7 @@ else
     strip --strip-all -o out/libphonon.so build/phonon/src/core/libphonon.so
 fi
 cp steam-audio/core/src/core/{phonon.h,phonon_interfaces.h} build/phonon/src/core/phonon_version.h out
+# The tests above link the code statically; this loads the library as the game does.
+g++ -O2 -std=c++17 -Iout "$here/benchmark.cpp" -o out/benchmark $([ $os = windows ] && echo -static || echo -ldl)
+out/benchmark out/*phonon.$([ $os = windows ] && echo dll || echo so) "$jobs"
 ls -l out

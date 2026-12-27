@@ -154,10 +154,41 @@ index a221372..7a498ac 100644
  
  namespace ipl {
  
+diff --git a/core/src/core/float8_delay.cpp b/core/src/core/float8_delay.cpp
+index 422c36a..ffb3ba8 100644
+--- a/core/src/core/float8_delay.cpp
++++ b/core/src/core/float8_delay.cpp
+@@ -41,7 +41,7 @@ void IPL_FLOAT8_ATTR Delay::get(float8_t& out)
+     }
+     else
+     {
+-        alignas(float8_t) float values[8];
++        alignas(32) float values[8];
+ 
+         for (auto i = 0; i < 8; ++i)
+         {
+@@ -71,7 +71,7 @@ void IPL_FLOAT8_ATTR Delay::put(float8_t in)
+     }
+     else
+     {
+-        alignas(float8_t) float values[8];
++        alignas(32) float values[8];
+         float8::store(values, in);
+ 
+         for (auto i = 0; i < 8; ++i)
 diff --git a/core/src/core/iir.h b/core/src/core/iir.h
-index 4f5e4b7..3a11c10 100644
+index 4f5e4b7..759d302 100644
 --- a/core/src/core/iir.h
 +++ b/core/src/core/iir.h
+@@ -145,7 +145,7 @@ private:
+     float mYm2; // Output value from 2 samples ago.
+     alignas(float4_t) float mCoeffs4[8][4]; // Filter coefficient matrix for SIMD acceleration, precomputed in setFilter.
+ #if defined(IPL_ENABLE_FLOAT8)
+-    alignas(float8_t) float mCoeffs8[12][8]; // Filter coefficient matrix for SIMD acceleration, precomputed in setFilter.
++    alignas(32) float mCoeffs8[12][8]; // Filter coefficient matrix for SIMD acceleration, precomputed in setFilter.
+ #endif
+ 
+     void (IIR2Filterer::* mResetFilterDispatch)();
 @@ -272,7 +272,7 @@ private:
      float (IIRFilterer::* m_applyFloat)(float);
      float4_t (IIRFilterer::* m_applyFloat4)(float4_t);
