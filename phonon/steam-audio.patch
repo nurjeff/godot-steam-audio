@@ -1,5 +1,5 @@
 diff --git a/core/CMakeLists.txt b/core/CMakeLists.txt
-index 9553e7f..33e4854 100644
+index 9553e7f..793c2b1 100644
 --- a/core/CMakeLists.txt
 +++ b/core/CMakeLists.txt
 @@ -122,8 +122,14 @@ endif()
@@ -18,7 +18,17 @@ index 9553e7f..33e4854 100644
      add_compile_definitions(
          WIN32
          WINDOWS
-@@ -248,7 +254,7 @@ find_package(MySOFA REQUIRED)
+@@ -162,9 +168,6 @@ if (IPL_OS_LINUX)
+     if (IPL_CPU_X86)
+         add_compile_options(-m32 -mfpmath=sse -march=native)
+     endif()
+-    if (STEAMAUDIO_ENABLE_AVX)
+-        add_compile_options(-fabi-version=6)
+-    endif()
+ endif()
+ 
+ # macOS flags
+@@ -248,7 +251,7 @@ find_package(MySOFA REQUIRED)
  find_package(FlatBuffers REQUIRED)
  
  if (STEAMAUDIO_ENABLE_EMBREE)

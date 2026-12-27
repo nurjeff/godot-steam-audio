@@ -1,0 +1,19 @@
+name: phonon-linux
+run-name: Build libphonon.so
+on:
+  workflow_dispatch:
+
+jobs:
+  phonon:
+    # Its glibc is what players need at least.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: build
+        run: |
+          sudo apt-get install -y ninja-build
+          bash phonon/build.sh "$RUNNER_TEMP/phonon"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phonon-linux
+          path: ${{ runner.temp }}/phonon/out/
