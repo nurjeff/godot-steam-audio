@@ -67,6 +67,27 @@ file and a real probe count that the simulator never saw, which is indistinguish
 probes at all. It warns, too, when it bakes at run time with no `data_path`, since that repeats the
 whole bake on every launch.
 
+Its box follows the level (`fit_to_level`): a fixed one is outgrown without a word, and everything
+past its edge then has no route at all. The file remembers which geometry and settings it was baked
+from and is baked again when they change (`rebake_when_stale`).
+
+Rays need enough `reflection_bounces` to last as long as the room rings. In rooms 2 to 5 m across, 16
+ended every reverb after a third of a second; 64 with a `reflection_duration` of 1 s let a stone
+basement ring for its full second, in less time per pass than 16 bounces and 2 s took. What is fed to the
+reverb goes through a filter (`reverb_eq.hpp`) that takes out what decoding first-order ambisonics
+does to it: without it reverb is some 10 dB too loud below 800 Hz and as much too dull above 2 kHz.
+
+Steam Audio uses a route as soon as one ray fits through it, at full level: a door open by a hand's
+breadth sounded like an open one. `gap.cpp` measures how much of each route a `SteamAudioDynamicGeometry`
+leaves open and lowers the route by it. A route it blocks makes Steam Audio search the whole probe graph
+for another, milliseconds per source that grow with the level; sources behind shut doors take turns at
+that search within 12 ms a pass (`path_searches`, `pathing_ms` and `gap_ms` in `get_stats()`).
+
+Players, geometry and probes can come and go at any time. The simulator only changes between two of its
+passes, so the changes wait for the next gap instead of the game waiting for the ray tracer. What a
+source needs to have reverb is made ahead on the worker and reused: made on the game thread when a sound
+started, it cost up to 5 ms of that frame.
+
 Windows and Linux x86-64 are built and exercised; Android, macOS and iOS come from CI and are
 unverified. Single listener only.
 

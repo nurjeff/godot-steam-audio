@@ -1,6 +1,7 @@
 #ifndef STEAM_AUDIO_PLAYER_H
 #define STEAM_AUDIO_PLAYER_H
 
+#include <godot_cpp/variant/dictionary.hpp>
 #include "godot_cpp/classes/audio_stream.hpp"
 #include "godot_cpp/classes/wrapped.hpp"
 #include "steam_audio.hpp"
@@ -62,6 +63,10 @@ private:
 		// Simulated reflections arrive at their physically correct level, and for speech that
 		// reads as too much: the Unity and FMOD integrations expose the same knob for it.
 		1.0f, // reflection_mix
+		// Around a corner most of what arrives is reverb. At a voice's taste setting for being in view,
+		// one from the cellar came up the stairs drier than it sounds next to the speaker. Much above
+		// this, stepping out of view made it louder.
+		0.7f, // hidden_reflection_mix
 		// Zero leaves only what the room adds: a listener's own voice as reflections, for one.
 		1.0f, // direct_mix
 		// Render this source's reflections as parametric reverb: a diffuse tail from the room's
@@ -158,6 +163,8 @@ public:
 	void set_baked_reverb_on(bool p_on);
 	float get_reflection_mix();
 	void set_reflection_mix(float p_reflection_mix);
+	float get_hidden_reflection_mix();
+	void set_hidden_reflection_mix(float p_mix);
 	float get_direct_mix();
 	void set_direct_mix(float p_direct_mix);
 	bool is_reflection_parametric();
@@ -168,6 +175,7 @@ public:
 	// carries. Read-only; the point is to be able to see pathing working.
 	bool is_path_active();
 	bool is_reflection_active();
+	Dictionary get_debug_state();
 	Vector3 get_path_eq();
 	float get_path_level();
 	// What the simulation last computed for the direct path, so the shape of an occlusion

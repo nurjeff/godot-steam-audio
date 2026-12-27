@@ -2,6 +2,7 @@
 #define STEAM_AUDIO_H
 
 #include "godot_cpp/variant/transform3d.hpp"
+#include <chrono>
 #include <phonon.h>
 #include <godot_cpp/classes/audio_stream_player3d.hpp>
 #include <godot_cpp/classes/engine.hpp>
@@ -39,17 +40,52 @@ struct GlobalSteamAudioState {
 	IPLHRTF hrtf = nullptr;
 	IPLAmbisonicsEncodeEffect ambi_enc_effect = nullptr;
 	IPLAmbisonicsDecodeEffect ambi_dec_effect = nullptr;
+	std::vector<float> reverb_eq;
+	// Audio thread only.
+	std::chrono::steady_clock::time_point last_catch_up{};
 	IPLSimulationSettings sim_cfg{};
+	// Reflections and pathing, run by the worker. Sources join it only while the worker is idle.
 	IPLSimulator sim = nullptr;
+	// Direct sound only, run on the game thread alone, so a new source joins it on the next tick
+	// instead of after the worker's pass. Until it is simulated, Steam Audio reports a source at full
+	// volume and in plain view, and that is how sounds played for their first moments.
+	IPLSimulator direct_sim = nullptr;
+	// Reflection rays never pass through geometry, so the reverb beyond a closed door, a closet's
+	// panels or a ceiling never reached the listener; only the direct line was transmitted. The
+	// scout's rays (direct simulation, game thread) find the most transmissive partition nearby
+	// with open space behind it, and the leak simulator (reflections, worker) simulates the
+	// sources from an ear placed there. Mixed in through that partition's transmission.
+	IPLSimulator scout_sim = nullptr;
+	// Measures how far doors stand open along the paths; see gap.cpp. Worker.
+	IPLSimulator gap_sim = nullptr;
+	IPLSimulator leak_sim = nullptr;
+	// Per band, what the partition lets through, weighted by how much of the listener's
+	// surroundings it makes up; zero without one. Written by tick(), read under listener_mux.
+	float leak_eq[IPL_NUM_BANDS] = { 0.0f, 0.0f, 0.0f };
+	// Set while the ear moves to another space, so what is heard through the walls fades between them.
+	std::atomic<bool> leak_mute{ false };
 	// Written by tick(), read by the audio thread for decoding: copy it under listener_mux.
 	IPLCoordinateSpace3 listener_coords{};
 	std::mutex listener_mux;
 	std::mutex refl_ir_lock;
 };
 
+// Where a hybrid reverb hands over from the convolved impulse response to the parametric tail.
+// Shorter halves the convolution per source; the parametric tail carries the rest.
+constexpr float kHybridTransitionSeconds = 0.5f;
+
 struct SteamAudioSource {
 	AudioStreamPlayer3D *player = nullptr;
-	IPLSource src;
+	// Pathing, in the worker's simulator. Light: no reflection buffers.
+	IPLSource src = nullptr;
+	// Direct sound, in the direct simulator.
+	IPLSource direct_src = nullptr;
+	// Reflections, in the worker's simulator, only while the source holds or recently held a
+	// reflection slot: a reflecting source carries several MB of energy fields and impulse responses.
+	IPLSource refl_src = nullptr;
+	// Reflections heard from the other side of a partition, in the leak simulator, for the
+	// loudest reflecting sources while there is a partition to hear through.
+	IPLSource leak_src = nullptr;
 };
 
 class SteamAudioPlayer;
@@ -90,6 +126,7 @@ struct SteamAudioSourceConfig {
 	bool path_validation;
 	bool is_baked_reverb_on;
 	float reflection_mix;
+	float hidden_reflection_mix;
 	float direct_mix;
 	bool reflection_parametric;
 };
@@ -113,6 +150,12 @@ struct SteamAudioEffects {
 	// reflections' treble then decided where an occluded source seemed to be.
 	IPLDirectEffect path_eq;
 	IPLBinauralEffect path_binaural;
+	// The leaked reverb: the source through the partition's EQ, then its own reflection effect,
+	// added to the reflections before they are decoded. Made and dropped with leak_src.
+	IPLDirectEffect leak_eq = nullptr;
+	IPLReflectionEffect leak = nullptr;
+	// The reflections' own input EQ, for a source heard through the walls it is shut in.
+	IPLDirectEffect refl_eq = nullptr;
 };
 
 struct LocalSteamAudioBuffers {
@@ -123,6 +166,8 @@ struct LocalSteamAudioBuffers {
 	IPLAudioBuffer refl_out;
 	IPLAudioBuffer path_mono;
 	IPLAudioBuffer path_out;
+	IPLAudioBuffer leak_mono;
+	IPLAudioBuffer leak_ambi;
 	IPLAudioBuffer out;
 };
 
@@ -133,6 +178,20 @@ struct LocalSteamAudioState {
 	IPLVector3 hrtf_direction{ 0.0f, 0.0f, -1.0f };
 	IPLDirectEffectParams direct_outputs{ {} };
 	std::mutex direct_mux;
+	// Whether direct_outputs were simulated on the last tick for the source as it plays now. A sound
+	// that starts holds its first samples until they are.
+	std::atomic<bool> direct_fresh{ false };
+	// Game thread: in the direct simulator yet, the player's volume, and how loud the source reaches
+	// the listener (volume times distance attenuation), which ranks it for the budgets.
+	bool direct_added = false;
+	float volume_linear = 1.0f;
+	float loudness = 0.0f;
+	// What of it reaches the listener, all paths together (game thread), and whether it is outside
+	// the voice budget or too quiet to hear, so the audio thread plays it silently.
+	float audibility = 0.0f;
+	std::atomic<bool> voice_virtual{ false };
+	// Since when it has been outside the voice budget (Time ticks, ms; 0 inside it).
+	uint64_t voice_out_since = 0;
 	IPLReflectionEffectParams refl_outputs{ {} };
 	LocalSteamAudioBuffers bufs;
 	SteamAudioEffects fx;
@@ -148,6 +207,11 @@ struct LocalSteamAudioState {
 	std::atomic<bool> path_active{ false };
 	// Whether the simulator still has pathing inputs for this source. Game thread only.
 	bool path_in_sim = false;
+	int path_job = -1;
+	// Its baked routes were blocked when last looked at, and the pass that last searched for others.
+	bool path_blocked = false;
+	uint32_t path_searched = 0;
+	uint64_t path_blocked_since = 0;
 	// The coefficients last read for it, to tell a fresh result from one Steam Audio kept.
 	std::vector<float> path_last;
 	// The same for reflections and direct sound. The simulator keeps a source's last inputs, so one
@@ -156,6 +220,20 @@ struct LocalSteamAudioState {
 	bool direct_in_sim = false;
 	// When the source last won a reflection slot (Time ticks, ms), so it keeps it for a moment.
 	uint64_t refl_slot_since = 0;
+	// When it last held one, so refl_src and the reflection effect go once it has not for a while.
+	uint64_t refl_last_held = 0;
+	// The reflection effect exists only with refl_src. The audio thread reads it, and refl_fx_type,
+	// under the global refl_ir_lock.
+	IPLReflectionEffectType refl_fx_type = IPL_REFLECTIONEFFECTTYPE_PARAMETRIC;
+	// Where the source was for the pass in flight, and for the outputs it holds. A source that stops
+	// keeps them, and plays them again at once if it restarts where they were simulated.
+	IPLVector3 refl_input_pos{};
+	IPLVector3 refl_output_pos{};
+	// A change of type waits for the old one to fade out: until then the slot reads as lost.
+	uint64_t refl_swap_at = 0;
+	// Same for paths: a slot in the path budget, held for a moment once won.
+	bool path_slot = false;
+	uint64_t path_slot_since = 0;
 	// What the occluders let through the last time the line to the source hit one (see tick()).
 	// Until then, Steam Audio's generic material.
 	float held_transmission[IPL_NUM_BANDS] = { 0.1f, 0.05f, 0.03f };
@@ -167,6 +245,33 @@ struct LocalSteamAudioState {
 	IPLVector3 sim_direction{ 0.0f, 0.0f, -1.0f };
 	// Ambisonic order of the last reflection block, so its tail is decoded the same way.
 	int last_refl_order = 0;
+	// The leak's outputs, effect type and slot, under refl_ir_lock like the reflections'. Unlike
+	// those they are not kept: a leak heard from somewhere the listener no longer is would be wrong.
+	IPLReflectionEffectParams leak_outputs{ {} };
+	IPLReflectionEffectType leak_fx_type = IPL_REFLECTIONEFFECTTYPE_PARAMETRIC;
+	std::atomic<bool> leak_in_range{ false };
+	bool leak_in_sim = false;
+	uint64_t leak_last_held = 0;
+	// A hidden source shut in a small space (a closet, a drawer) rings in the listener's room only
+	// through its walls: its reflections are simulated from source_ear, just outside them, and sent
+	// through refl_through (per band, under direct_mux; one without walls sends at one). Game thread.
+	bool source_ear_valid = false;
+	IPLVector3 source_ear{};
+	uint64_t source_ear_at = 0;
+	float refl_through[IPL_NUM_BANDS] = { 1.0f, 1.0f, 1.0f };
+	// The simulator swaps a source's impulse response as its pass ends, not at harvest, so the
+	// reverb moves between the source and its ear in silence: ear_mute fades it out, the switch
+	// bumps ear_epoch, and it fades back in once a pass from the new place is harvested.
+	bool ear_found = false;
+	IPLVector3 found_ear{};
+	float found_through[IPL_NUM_BANDS] = { 1.0f, 1.0f, 1.0f };
+	uint64_t ear_mute_since = 0;
+	int ear_epoch = 0;
+	int refl_input_epoch = 0;
+	int refl_output_epoch = 0;
+	std::atomic<bool> ear_mute{ false };
+	std::atomic<int> ear_epoch_mix{ 0 };
+	void update_ear_mute() { ear_mute.store(ear_mute_since != 0 || refl_output_epoch != ear_epoch); }
 	std::mutex path_mux;
 };
 

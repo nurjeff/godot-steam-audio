@@ -34,6 +34,8 @@ public:
 	static int num_diffuse_samples;
 	static float max_refl_duration;
 	static int max_num_refl_srcs;
+	static int max_num_path_srcs;
+	static int max_num_voices;
 	static int num_refl_threads;
 	static IPLSceneType scene_type;
 	static IPLReflectionEffectType reflection_type;
@@ -62,6 +64,10 @@ public:
 	void set_num_refl_threads(int p_num_refl_threads);
 	int get_max_num_refl_srcs();
 	void set_max_num_refl_srcs(int p_max_num_refl_srcs);
+	int get_max_num_path_srcs();
+	void set_max_num_path_srcs(int p_max_num_path_srcs);
+	int get_max_num_voices();
+	void set_max_num_voices(int p_max_num_voices);
 	float get_max_refl_duration();
 	void set_max_refl_duration(float p_max_refl_duration);
 	int get_num_diffuse_samples();

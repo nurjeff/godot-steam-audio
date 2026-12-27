@@ -12,8 +12,10 @@ class SteamAudioListener : public Node3D {
 
 private:
 	int num_refl_rays = 4096;
-	int num_refl_bounces = 16;
-	float refl_duration = 2.0f;
+	// In small rooms rays hit a wall every 2 m or so: 16 bounces cut the reverb off after a third of a second.
+	int num_refl_bounces = 64;
+	// What is longer than this comes from the tail, whose decay is measured on what is here.
+	float refl_duration = 1.0f;
 	int refl_ambisonics_order = 1;
 	float irradiance_min_dist = 1.0f;
 

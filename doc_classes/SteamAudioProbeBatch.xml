@@ -55,6 +55,9 @@
 		<member name="data_path" type="String" setter="set_data_path" getter="get_data_path" default="&quot;&quot;">
 			Where the baked data lives. If the file exists it is loaded instead of baking; otherwise, with [member save_after_bake] on, the bake is written here.
 		</member>
+		<member name="fit_to_level" type="bool" setter="set_fit_to_level" getter="is_fit_to_level" default="true">
+			Cover all static geometry in the scene, whatever [member size] and the node's transform say. A level that outgrows a fixed box leaves sounds beyond it without any route.
+		</member>
 		<member name="height" type="float" setter="set_height" getter="get_height" default="1.5">
 			How far above the floor probes are placed, roughly ear height.
 		</member>
@@ -81,6 +84,9 @@
 		</member>
 		<member name="prepare_on_ready" type="bool" setter="set_prepare_on_ready" getter="is_prepare_on_ready" default="true">
 			Load or bake as soon as the node enters the tree. Turn it off to control the timing yourself with [method bake] or [method load_data].
+		</member>
+		<member name="rebake_when_stale" type="bool" setter="set_rebake_when_stale" getter="is_rebake_when_stale" default="true">
+			Bake again when the static geometry or the settings are not the ones the file at [member data_path] was baked with, and write the result there. An exported game bakes too, but keeps the result to itself.
 		</member>
 		<member name="reverb_ambisonics_order" type="int" setter="set_reflection_order" getter="get_reflection_order" default="1">
 			Ambisonic order of the baked impulse responses.

@@ -65,6 +65,7 @@ private:
 	bool tail_done = false;
 	int tail_blocks = 0;
 	int tail_drain = 2;
+	static constexpr float kMaxTailSeconds = 8.0f;
 	PackedVector2Array scratch;
 	// This block's copy of what tick() last wrote, so the audio thread never reads it mid-update.
 	// The tail keeps using the last one.
@@ -77,6 +78,42 @@ private:
 	// or lost, a reflection slot won or lost. The mix eases toward them, so a jump plays as a short
 	// fade instead of a cut. A sound that (re)starts takes them as they are.
 	bool eased = false;
+	// Whether this sound has started pulling from its source, and for how many blocks it has waited
+	// for the source's first simulation. Reset with eased whenever a sound starts.
+	bool started = false;
+	int held_blocks = 0;
+	static constexpr float kMaxHoldSeconds = 0.25f;
+	// Out of the voice budget the effects are skipped and the source only advances. It fades out
+	// over kVoiceOutSeconds and back in over kVoiceInSeconds; coming back, the effects start fresh.
+	float voice_gain = 1.0f;
+	bool voice_was_virtual = false;
+	static constexpr float kVoiceOutSeconds = 0.25f;
+	static constexpr float kVoiceInSeconds = 0.05f;
+	// The sound's dry mono input since it started, up to kCatchUpSeconds of it. Reverb that arrives
+	// after the sound began (its first reflection pass, or a slot won mid-sound) is fed this first,
+	// so it rings with what was already played instead of only with what comes next.
+	static constexpr float kCatchUpSeconds = 0.4f;
+	std::vector<float> history;
+	// The last samples of the dry sound and this block, for the reverb's filter.
+	std::vector<float> eq_line;
+	void equalize_reverb(const std::vector<float> &taps, IPLAudioBuffer &mono);
+	int history_blocks = 0;
+	int history_next = 0;
+	int blocks_played = 0;
+	void begin_sound() {
+		eased = false;
+		started = false;
+		held_blocks = 0;
+		voice_gain = 1.0f;
+		voice_was_virtual = false;
+		history_blocks = 0;
+		history_next = 0;
+		blocks_played = 0;
+		eq_line.clear();
+	}
+	void remember_block(const IPLAudioBuffer &mono, int capacity);
+	void catch_up_reverb(GlobalSteamAudioState *gs, LocalSteamAudioState *ls, int capacity,
+			IPLReflectionEffect effect, IPLReflectionEffectParams &outputs, IPLAudioBuffer &wet, const float *through);
 	float eased_occlusion = 1.0f;
 	float eased_transmission[IPL_NUM_BANDS] = { 1.0f, 1.0f, 1.0f };
 	float eased_path_sh[4] = {};
@@ -85,9 +122,25 @@ private:
 	float path_gain = 0.0f;
 	float refl_gain = 0.0f;
 	bool refl_was_on = false;
+	float refl_send_was = 0.0f;
+	// How much the reverb gains by the source being out of sight.
+	float hidden_boost = 1.0f;
+	// The reverb from beyond a partition: faded like a slot, its EQ eased as the ear moves.
+	float leak_gain = 0.0f;
+	bool leak_was_on = false;
+	float leak_ear_gain = 1.0f;
+	float eased_leak_eq[IPL_NUM_BANDS] = {};
+	float refl_through_now[IPL_NUM_BANDS] = { 1.0f, 1.0f, 1.0f };
+	float eased_refl_through[IPL_NUM_BANDS] = { 1.0f, 1.0f, 1.0f };
+	float ear_gain = 1.0f;
+	int ear_epoch_now = 0;
+	int ear_epoch_seen = 0;
+	bool refl_eq_was_on = false;
+	void mix_leak(GlobalSteamAudioState *gs, LocalSteamAudioState *ls, IPLReflectionEffectType type, float block_seconds, bool snap, int history_capacity);
+	IPLAudioBuffer *reflection_input(LocalSteamAudioState *ls, float block_seconds, bool snap);
 
 	void snapshot(LocalSteamAudioState *ls);
-	void ease_direct(float ease);
+	void ease_direct(float block_seconds, bool snap);
 	int32_t mix_dry(AudioFrame *buffer, float rate_scale, int32_t frames);
 	int process_block(GlobalSteamAudioState *gs, LocalSteamAudioState *ls, float rate_scale);
 	int process_tail_block(GlobalSteamAudioState *gs, LocalSteamAudioState *ls);

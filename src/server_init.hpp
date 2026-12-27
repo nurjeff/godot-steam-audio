@@ -7,7 +7,7 @@ IPLAudioSettings create_audio_cfg();
 IPLHRTF create_hrtf(IPLContext ctx, IPLAudioSettings audio_cfg);
 IPLAmbisonicsDecodeEffect create_ambisonics_decode_effect(IPLContext ctx, IPLAudioSettings audio_cfg, IPLHRTF hrtf);
 IPLAmbisonicsEncodeEffect create_ambisonics_encode_effect(IPLContext ctx, IPLAudioSettings audio_cfg);
-IPLSimulator create_simulator(IPLContext ctx, IPLAudioSettings audio_cfg, IPLSceneSettings scene_cfg);
+IPLSimulator create_simulator(IPLContext ctx, IPLAudioSettings audio_cfg, IPLSceneSettings scene_cfg, IPLSimulationFlags flags);
 IPLSceneSettings create_scene_cfg(IPLContext ctx);
 IPLContext create_ctx();
 

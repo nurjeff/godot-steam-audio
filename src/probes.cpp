@@ -1,5 +1,7 @@
 #include "probes.hpp"
 #include "config.hpp"
+#include "geometry_common.hpp"
+#include "godot_cpp/classes/dir_access.hpp"
 #include "godot_cpp/classes/engine.hpp"
 #include "godot_cpp/classes/file_access.hpp"
 #include "godot_cpp/classes/os.hpp"
@@ -8,6 +10,10 @@
 #include "godot_cpp/variant/utility_functions.hpp"
 #include "server.hpp"
 #include <algorithm>
+#include <cmath>
+
+constexpr uint32_t kFileMagic = 0x31425047; // "GPB1"
+constexpr int64_t kFileHeader = 4 + 8 + 8;
 
 // iplPathBakerBake calls this without checking it for null, so it cannot be omitted.
 static void IPLCALL bake_progress(IPLfloat32 progress, void *user_data) {
@@ -23,6 +29,9 @@ void SteamAudioProbeBatch::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("is_built"), &SteamAudioProbeBatch::is_built);
 	ADD_SIGNAL(MethodInfo("baked", PropertyInfo(Variant::INT, "probe_count")));
 
+	ClassDB::bind_method(D_METHOD("is_fit_to_level"), &SteamAudioProbeBatch::is_fit_to_level);
+	ClassDB::bind_method(D_METHOD("set_fit_to_level", "value"), &SteamAudioProbeBatch::set_fit_to_level);
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "fit_to_level"), "set_fit_to_level", "is_fit_to_level");
 	ClassDB::bind_method(D_METHOD("get_size"), &SteamAudioProbeBatch::get_size);
 	ClassDB::bind_method(D_METHOD("set_size", "value"), &SteamAudioProbeBatch::set_size);
 	ADD_PROPERTY(PropertyInfo(Variant::VECTOR3, "size"), "set_size", "get_size");
@@ -50,6 +59,10 @@ void SteamAudioProbeBatch::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("is_save_after_bake"), &SteamAudioProbeBatch::is_save_after_bake);
 	ClassDB::bind_method(D_METHOD("set_save_after_bake", "value"), &SteamAudioProbeBatch::set_save_after_bake);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "save_after_bake"), "set_save_after_bake", "is_save_after_bake");
+
+	ClassDB::bind_method(D_METHOD("is_rebake_when_stale"), &SteamAudioProbeBatch::is_rebake_when_stale);
+	ClassDB::bind_method(D_METHOD("set_rebake_when_stale", "value"), &SteamAudioProbeBatch::set_rebake_when_stale);
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "rebake_when_stale"), "set_rebake_when_stale", "is_rebake_when_stale");
 
 	ADD_GROUP("Pathing", "path_");
 
@@ -150,16 +163,58 @@ int SteamAudioProbeBatch::threads() const {
 // Steam Audio maps a unit cube centred on the origin through this matrix, and reads the matrix
 // transposed, so the basis vectors go across the rows.
 IPLMatrix4x4 SteamAudioProbeBatch::volume_transform() const {
+	if (fit_to_level) {
+		const GeometryPrint level = SteamAudioServer::get_singleton()->get_level_print();
+		if (!level.empty) {
+			const AABB box = level.bounds.grow(0.1f);
+			return ipl_matrix_from(Transform3D(Basis::from_scale(box.size), box.get_center()));
+		}
+	}
 	Transform3D trf = get_global_transform();
 	trf.basis = trf.basis.scaled_local(size);
 	return ipl_matrix_from(trf);
+}
+
+// Of everything the baked data depends on: the static geometry and the settings.
+uint64_t SteamAudioProbeBatch::fingerprint() const {
+	uint64_t h = SteamAudioServer::get_singleton()->get_level_print().hash;
+	auto mix = [&h](double value) { h = (h ^ uint64_t(std::llround(value * 1000.0))) * 1099511628211ull; };
+	if (!fit_to_level) {
+		const Transform3D trf = get_global_transform();
+		for (int i = 0; i < 3; i++) {
+			mix(size[i]);
+			mix(trf.origin[i]);
+			for (int j = 0; j < 3; j++) {
+				mix(trf.basis[i][j]);
+			}
+		}
+	}
+	for (double value : { double(fit_to_level), double(spacing), double(height), double(influence_scale), double(bake_static_only), double(bake_pathing), double(bake_reverb) }) {
+		mix(value);
+	}
+	if (bake_pathing) {
+		for (double value : { double(path_samples), double(path_radius), double(path_threshold), double(path_visibility_range), double(path_range) }) {
+			mix(value);
+		}
+	}
+	if (bake_reverb) {
+		for (double value : { double(reflection_rays), double(reflection_bounces), double(reflection_duration), double(reflection_order), double(reflection_diffuse_samples), double(irradiance_min_distance), double(SteamAudioConfig::reflection_type) }) {
+			mix(value);
+		}
+	}
+	return h == 0 ? 1 : h;
 }
 
 bool SteamAudioProbeBatch::build() {
 	if (is_prepared) {
 		return batch != nullptr;
 	}
-	bool ok = (!data_path.is_empty() && FileAccess::file_exists(data_path)) ? load_internal(data_path) : bake_internal();
+	bool ok = !data_path.is_empty() && FileAccess::file_exists(data_path) && load_internal(data_path);
+	if (ok && rebake_when_stale && baked_from != fingerprint()) {
+		SteamAudio::log(SteamAudio::log_info, vformat("%s: the level changed since %s was baked, baking again.", get_name(), data_path).utf8().get_data());
+		ok = false;
+	}
+	ok = ok || bake_internal();
 	is_prepared = ok;
 	return ok;
 }
@@ -284,10 +339,13 @@ bool SteamAudioProbeBatch::bake_internal() {
 	}
 
 	restore_dynamic_geometry();
+	baked_from = fingerprint();
 	uint64_t took = Time::get_singleton()->get_ticks_msec() - started;
 	SteamAudio::log(SteamAudio::log_info, vformat("Baked %d probes in %d ms.", probe_count, int(took)).utf8().get_data());
 
-	if (save_after_bake && !data_path.is_empty()) {
+	// An exported game cannot write into its own package.
+	const bool writable = !(data_path.begins_with("res://") && OS::get_singleton()->has_feature("template"));
+	if (save_after_bake && !data_path.is_empty() && writable) {
 		save_data(data_path);
 	}
 	if (data_path.is_empty()) {
@@ -326,13 +384,23 @@ bool SteamAudioProbeBatch::save_data(const String &path) {
 	memcpy(bytes.ptrw(), iplSerializedObjectGetData(obj), size_t(len));
 	iplSerializedObjectRelease(&obj);
 
-	Ref<FileAccess> file = FileAccess::open(path, FileAccess::WRITE);
+	// Written beside it and moved over: another instance may be loading the file right now.
+	const String part = path + vformat(".%d.part", OS::get_singleton()->get_process_id());
+	Ref<FileAccess> file = FileAccess::open(part, FileAccess::WRITE);
 	if (file.is_null()) {
 		UtilityFunctions::push_error("[godot-steam-audio] Cannot write ", path, ".");
 		return false;
 	}
+	file->store_32(kFileMagic);
+	file->store_64(baked_from);
+	file->store_64(uint64_t(bytes.size()));
 	file->store_buffer(bytes);
 	file->close();
+	if (DirAccess::rename_absolute(part, path) != Error::OK) {
+		DirAccess::remove_absolute(part);
+		UtilityFunctions::push_warning("[godot-steam-audio] Could not replace ", path, ", probably because another instance has it open.");
+		return false;
+	}
 	SteamAudio::log(SteamAudio::log_info, vformat("Saved %d probes to %s.", probe_count, path).utf8().get_data());
 	return true;
 }
@@ -348,7 +416,20 @@ bool SteamAudioProbeBatch::load_internal(const String &path) {
 		UtilityFunctions::push_error("[godot-steam-audio] Cannot read ", path, ".");
 		return false;
 	}
-	PackedByteArray bytes = file->get_buffer(int64_t(file->get_length()));
+	// Files from before the header hold only Steam Audio's own data.
+	int64_t length = int64_t(file->get_length());
+	baked_from = 0;
+	if (length >= kFileHeader && file->get_32() == kFileMagic) {
+		baked_from = file->get_64();
+		if (int64_t(file->get_64()) != length - kFileHeader) {
+			UtilityFunctions::push_error("[godot-steam-audio] ", path, " is cut short.");
+			return false;
+		}
+		length -= kFileHeader;
+	} else {
+		file->seek(0);
+	}
+	PackedByteArray bytes = file->get_buffer(length);
 	file->close();
 	if (bytes.is_empty()) {
 		UtilityFunctions::push_error("[godot-steam-audio] ", path, " is empty.");

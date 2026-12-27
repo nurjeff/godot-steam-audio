@@ -3,6 +3,7 @@
 
 #include "godot_cpp/classes/node3d.hpp"
 #include "godot_cpp/classes/wrapped.hpp"
+#include "geometry_common.hpp"
 #include "material.hpp"
 #include "phonon.h"
 
@@ -13,6 +14,7 @@ class SteamAudioGeometry : public Node3D {
 
 private:
 	std::vector<IPLStaticMesh> meshes;
+	GeometryPrint print;
 	Ref<SteamAudioMaterial> mat;
 
 	void create_geometry();
@@ -21,6 +23,7 @@ private:
 	void unregister_geometry();
 
 	void ready_internal();
+	void enter_scene();
 
 protected:
 	static void _bind_methods();

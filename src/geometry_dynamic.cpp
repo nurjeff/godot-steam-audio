@@ -30,14 +30,20 @@ void SteamAudioDynamicGeometry::_bind_methods() {
 void SteamAudioDynamicGeometry::recalculate() {
 	unregister_geometry();
 	destroy_geometry();
-	create_geometry();
-	register_geometry();
+	if (is_inside_tree()) {
+		enter_scene();
+	}
 }
 
 void SteamAudioDynamicGeometry::_notification(int p_what) {
 	switch (p_what) {
 		case NOTIFICATION_ENTER_TREE:
 			ready_internal();
+			break;
+		case NOTIFICATION_EXIT_TREE:
+			if (!Engine::get_singleton()->is_editor_hint()) {
+				unregister_geometry();
+			}
 			break;
 		case NOTIFICATION_PHYSICS_PROCESS:
 			process_internal(get_physics_process_delta_time());
@@ -51,15 +57,36 @@ void SteamAudioDynamicGeometry::ready_internal() {
 	}
 
 	set_physics_process(true);
+	enter_scene();
+}
 
-	create_geometry();
-	register_geometry();
+void SteamAudioDynamicGeometry::enter_scene() {
+	if (is_waiting) {
+		return;
+	}
+	// Back in the tree with its mesh made: only that goes back in.
+	if (is_init.load()) {
+		if (!registered) {
+			registered = true;
+			has_last_trf = false;
+			SteamAudioServer::get_singleton()->add_dynamic_mesh(mesh, corners, ipl_matrix_from(get_global_transform()));
+		}
+		return;
+	}
+	is_waiting = SteamAudioServer::get_singleton()->queue_geometry(this, [this] {
+		is_waiting = false;
+		create_geometry();
+		register_geometry();
+	});
+	if (!is_waiting) {
+		create_geometry();
+		register_geometry();
+	}
 }
 
 void SteamAudioDynamicGeometry::process_internal(double delta) {
 	if (!is_init.load()) {
-		create_geometry();
-		register_geometry();
+		enter_scene();
 		if (!is_init.load()) {
 			return; // SteamAudio is not properly initialized yet
 		}
@@ -104,10 +131,13 @@ void SteamAudioDynamicGeometry::create_geometry() {
 	IPLerror err = iplSceneCreate(gs->ctx, &sub_scene_cfg, &sub_scene);
 	handleErr(err);
 
+	corners.clear();
+	GeometryPrint print;
+	print.corners = &corners;
 	if (Object::cast_to<MeshInstance3D>(get_parent())) {
-		meshes = create_meshes_from_mesh_inst_3d(Object::cast_to<MeshInstance3D>(get_parent()), sub_scene, mat, true);
+		meshes = create_meshes_from_mesh_inst_3d(Object::cast_to<MeshInstance3D>(get_parent()), sub_scene, mat, true, &print);
 	} else if (Object::cast_to<CollisionShape3D>(get_parent())) {
-		meshes = create_meshes_from_coll_inst_3d(Object::cast_to<CollisionShape3D>(get_parent()), sub_scene, mat, true);
+		meshes = create_meshes_from_coll_inst_3d(Object::cast_to<CollisionShape3D>(get_parent()), sub_scene, mat, true, &print);
 	} else {
 		SteamAudio::log(SteamAudio::log_error, "The parent of SteamAudioGeometry must be a MeshInstance3D or a CollisionShape3D.");
 		return;
@@ -160,9 +190,16 @@ void SteamAudioDynamicGeometry::register_geometry() {
 	handleErr(err);
 
 	is_init.store(true);
-	SteamAudioServer::get_singleton()->add_dynamic_mesh(mesh);
+	registered = true;
+	SteamAudioServer::get_singleton()->add_dynamic_mesh(mesh, corners, mesh_cfg.transform);
 }
 
 void SteamAudioDynamicGeometry::unregister_geometry() {
+	SteamAudioServer::get_singleton()->forget_geometry(this);
+	is_waiting = false;
+	if (!registered) {
+		return;
+	}
+	registered = false;
 	SteamAudioServer::get_singleton()->remove_dynamic_mesh(mesh);
 }

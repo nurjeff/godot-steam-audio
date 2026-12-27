@@ -96,6 +96,9 @@
 		<member name="reflection_mix" type="float" setter="set_reflection_mix" getter="get_reflection_mix" default="1.0">
 			Gain applied to simulated (and baked) reflections before they are mixed with the direct sound. 1.0 is the physically simulated level, which for speech usually reads as too much reverb; 0.3 to 0.5 keeps voices intelligible while rooms still sound like rooms. Applies per source.
 		</member>
+		<member name="hidden_reflection_mix" type="float" setter="set_hidden_reflection_mix" getter="get_hidden_reflection_mix" default="0.7">
+			What [member reflection_mix] moves to while the source is out of sight, if that is lower. Around a corner most of what arrives is the room: a voice kept dry for talking face to face otherwise came up the cellar stairs drier than it sounds next to the speaker. Sound through walls and shut doors keeps [member reflection_mix]. Needs [member occlusion].
+		</member>
 		<member name="direct_mix" type="float" setter="set_direct_mix" getter="get_direct_mix" default="1.0">
 			Gain on the direct path only; reflections and pathing are fed from the dry input and are unaffected. 0 leaves just what the room adds, which is how a listener hears their own voice's reverb without hearing their own voice.
 		</member>

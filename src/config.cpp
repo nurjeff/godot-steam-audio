@@ -12,9 +12,18 @@ int SteamAudioConfig::max_ambisonics_order = 1;
 int SteamAudioConfig::max_num_occ_samples = 64;
 int SteamAudioConfig::max_num_refl_rays = 4096;
 int SteamAudioConfig::num_diffuse_samples = 32;
-float SteamAudioConfig::max_refl_duration = 2.0f;
+// As long as the listener asks for (reflection_duration): a source carries memory for all of it.
+float SteamAudioConfig::max_refl_duration = 1.0f;
 int SteamAudioConfig::max_num_refl_srcs = 8;
-int SteamAudioConfig::num_refl_threads = 2;
+// Each path search costs a few milliseconds on the worker, so only the loudest occluded sources get one.
+int SteamAudioConfig::max_num_path_srcs = 32;
+// Of the sources with reverb, this many loudest render their reflections by convolution (early
+// reflections and all); the rest get the parametric tail, at a fraction of the cost.
+// Sources rendered through the effects at once, loudest first. The rest, and any too quiet to hear,
+// keep playing silently, for the price of decoding their audio, and fade back in when they matter.
+int SteamAudioConfig::max_num_voices = 64;
+// 0: a quarter of the processor, 2 to 8.
+int SteamAudioConfig::num_refl_threads = 0;
 // Embree is faster, but Steam Audio 4.8 never detaches a released static mesh from the Embree
 // scene and hands its geometry id to the next one, so the first level change leaves the ray
 // tracer with a broken scene: no reflections, no occlusion, and usually a crash. Godot games
@@ -73,9 +82,18 @@ void SteamAudioConfig::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_max_num_refl_srcs", "p_max_num_refl_srcs"), &SteamAudioConfig::set_max_num_refl_srcs);
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "max_reflection_sources", PROPERTY_HINT_RANGE, "1,512,1"), "set_max_num_refl_srcs", "get_max_num_refl_srcs");
 
+	ClassDB::bind_method(D_METHOD("get_max_num_path_srcs"), &SteamAudioConfig::get_max_num_path_srcs);
+	ClassDB::bind_method(D_METHOD("set_max_num_path_srcs", "p_max_num_path_srcs"), &SteamAudioConfig::set_max_num_path_srcs);
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "max_pathing_sources", PROPERTY_HINT_RANGE, "0,512,1"), "set_max_num_path_srcs", "get_max_num_path_srcs");
+
+
+	ClassDB::bind_method(D_METHOD("get_max_num_voices"), &SteamAudioConfig::get_max_num_voices);
+	ClassDB::bind_method(D_METHOD("set_max_num_voices", "p_max_num_voices"), &SteamAudioConfig::set_max_num_voices);
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "max_voices", PROPERTY_HINT_RANGE, "1,4096,1"), "set_max_num_voices", "get_max_num_voices");
+
 	ClassDB::bind_method(D_METHOD("get_num_refl_threads"), &SteamAudioConfig::get_num_refl_threads);
 	ClassDB::bind_method(D_METHOD("set_num_refl_threads", "p_num_refl_threads"), &SteamAudioConfig::set_num_refl_threads);
-	ADD_PROPERTY(PropertyInfo(Variant::INT, "reflection_threads", PROPERTY_HINT_RANGE, "1,64,1"), "set_num_refl_threads", "get_num_refl_threads");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "reflection_threads", PROPERTY_HINT_RANGE, "0,64,1"), "set_num_refl_threads", "get_num_refl_threads");
 }
 
 SteamAudioConfig::SteamAudioConfig() {}
@@ -113,6 +131,8 @@ void SteamAudioConfig::ready_internal() {
 	if (SteamAudioServer::get_singleton()->get_global_state() == nullptr) {
 		return;
 	}
+	// After every player's physics step: a sound started this frame is simulated before it is heard.
+	set_physics_process_priority(1 << 20);
 	set_physics_process(true);
 }
 
@@ -158,6 +178,10 @@ void SteamAudioConfig::set_num_refl_threads(int p_num_refl_threads) { num_refl_t
 
 int SteamAudioConfig::get_max_num_refl_srcs() { return max_num_refl_srcs; }
 void SteamAudioConfig::set_max_num_refl_srcs(int p_max_num_refl_srcs) { max_num_refl_srcs = p_max_num_refl_srcs; }
+int SteamAudioConfig::get_max_num_path_srcs() { return max_num_path_srcs; }
+void SteamAudioConfig::set_max_num_path_srcs(int p_max_num_path_srcs) { max_num_path_srcs = p_max_num_path_srcs; }
+int SteamAudioConfig::get_max_num_voices() { return max_num_voices; }
+void SteamAudioConfig::set_max_num_voices(int p_max_num_voices) { max_num_voices = p_max_num_voices; }
 
 float SteamAudioConfig::get_max_refl_duration() { return max_refl_duration; }
 void SteamAudioConfig::set_max_refl_duration(float p_max_refl_duration) { max_refl_duration = p_max_refl_duration; }

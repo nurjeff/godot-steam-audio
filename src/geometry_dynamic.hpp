@@ -16,6 +16,7 @@ private:
 	IPLInstancedMesh mesh = nullptr;
 	IPLScene sub_scene = nullptr;
 	std::vector<IPLStaticMesh> meshes;
+	std::vector<IPLVector3> corners;
 
 	Ref<SteamAudioMaterial> mat;
 
@@ -25,6 +26,10 @@ private:
 	void unregister_geometry();
 
 	void ready_internal();
+	void enter_scene();
+	// Queued until the ray tracer pauses.
+	bool is_waiting = false;
+	bool registered = false;
 	Transform3D last_trf;
 	bool has_last_trf = false;
 	void process_internal(double delta);

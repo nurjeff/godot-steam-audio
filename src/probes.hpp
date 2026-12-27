@@ -20,12 +20,16 @@ private:
 	bool is_prepared = false;
 
 	Vector3 size{ 30.0f, 10.0f, 30.0f };
+	bool fit_to_level = true;
 	float spacing = 3.0f;
 	float height = 1.5f;
 	float influence_scale = 1.5f;
 	String data_path;
 	bool prepare_on_ready = true;
 	bool save_after_bake = false;
+	bool rebake_when_stale = true;
+	// What the loaded data was baked from; 0 for a file from before it was stored.
+	uint64_t baked_from = 0;
 
 	bool bake_pathing = true;
 	int path_samples = 1;
@@ -46,6 +50,7 @@ private:
 	int bake_threads = 0;
 
 	IPLMatrix4x4 volume_transform() const;
+	uint64_t fingerprint() const;
 	int threads() const;
 	bool bake_internal();
 	void restore_dynamic_geometry();
@@ -72,6 +77,10 @@ public:
 	bool rebuild(const String &path);
 	int get_probe_count() const { return probe_count; }
 
+	bool is_fit_to_level() const { return fit_to_level; }
+	void set_fit_to_level(bool p_on) { fit_to_level = p_on; }
+	bool is_rebake_when_stale() const { return rebake_when_stale; }
+	void set_rebake_when_stale(bool p_on) { rebake_when_stale = p_on; }
 	Vector3 get_size() const { return size; }
 	void set_size(Vector3 p_size) {
 		size = p_size;

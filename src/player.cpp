@@ -68,6 +68,7 @@ void SteamAudioPlayer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_path_vis_range", "p_v"), &SteamAudioPlayer::set_path_vis_range);
 	ClassDB::bind_method(D_METHOD("is_path_active"), &SteamAudioPlayer::is_path_active);
 	ClassDB::bind_method(D_METHOD("is_reflection_active"), &SteamAudioPlayer::is_reflection_active);
+	ClassDB::bind_method(D_METHOD("get_debug_state"), &SteamAudioPlayer::get_debug_state);
 	ClassDB::bind_method(D_METHOD("get_path_eq"), &SteamAudioPlayer::get_path_eq);
 	ClassDB::bind_method(D_METHOD("get_path_level"), &SteamAudioPlayer::get_path_level);
 	ClassDB::bind_method(D_METHOD("get_occlusion_level"), &SteamAudioPlayer::get_occlusion_level);
@@ -77,6 +78,8 @@ void SteamAudioPlayer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_baked_reverb_on", "p_on"), &SteamAudioPlayer::set_baked_reverb_on);
 	ClassDB::bind_method(D_METHOD("get_reflection_mix"), &SteamAudioPlayer::get_reflection_mix);
 	ClassDB::bind_method(D_METHOD("set_reflection_mix", "p_reflection_mix"), &SteamAudioPlayer::set_reflection_mix);
+	ClassDB::bind_method(D_METHOD("get_hidden_reflection_mix"), &SteamAudioPlayer::get_hidden_reflection_mix);
+	ClassDB::bind_method(D_METHOD("set_hidden_reflection_mix", "p_mix"), &SteamAudioPlayer::set_hidden_reflection_mix);
 	ClassDB::bind_method(D_METHOD("get_direct_mix"), &SteamAudioPlayer::get_direct_mix);
 	ClassDB::bind_method(D_METHOD("set_direct_mix", "p_direct_mix"), &SteamAudioPlayer::set_direct_mix);
 	ClassDB::bind_method(D_METHOD("is_reflection_parametric"), &SteamAudioPlayer::is_reflection_parametric);
@@ -112,6 +115,7 @@ void SteamAudioPlayer::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "max_reflection_distance", PROPERTY_HINT_RANGE, "0.0,20000.0,0.1"), "set_max_reflection_distance", "get_max_reflection_distance");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "baked_reverb"), "set_baked_reverb_on", "is_baked_reverb_on");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "reflection_mix", PROPERTY_HINT_RANGE, "0.0,2.0,0.01"), "set_reflection_mix", "get_reflection_mix");
+	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "hidden_reflection_mix", PROPERTY_HINT_RANGE, "0.0,2.0,0.01"), "set_hidden_reflection_mix", "get_hidden_reflection_mix");
 	ADD_PROPERTY(PropertyInfo(Variant::FLOAT, "direct_mix", PROPERTY_HINT_RANGE, "0.0,1.0,0.01"), "set_direct_mix", "get_direct_mix");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "reflection_parametric"), "set_reflection_parametric", "is_reflection_parametric");
 
@@ -171,16 +175,18 @@ SteamAudioPlayer::~SteamAudioPlayer() {
 		return;
 	}
 
-	// Removes and commits with the reflection simulation parked, so the source is no longer
-	// part of any simulation before it is released.
-	SteamAudioServer::get_singleton()->remove_source(local_state.src.src);
-	iplSourceRelease(&local_state.src.src);
+	// Hands its sources to the server, which releases them between two passes, and takes the
+	// reflection effects.
+	SteamAudioServer::get_singleton()->release_source_state(&local_state);
 	iplDirectEffectRelease(&local_state.fx.direct);
 	iplBinauralEffectRelease(&local_state.fx.binaural);
 	iplReflectionEffectRelease(&local_state.fx.refl);
 	iplAmbisonicsDecodeEffectRelease(&local_state.fx.refl_dec);
 	iplDirectEffectRelease(&local_state.fx.path_eq);
 	iplBinauralEffectRelease(&local_state.fx.path_binaural);
+	iplReflectionEffectRelease(&local_state.fx.leak);
+	iplDirectEffectRelease(&local_state.fx.leak_eq);
+	iplDirectEffectRelease(&local_state.fx.refl_eq);
 
 	iplAudioBufferFree(gs->ctx, &local_state.bufs.in);
 	iplAudioBufferFree(gs->ctx, &local_state.bufs.direct);
@@ -190,6 +196,8 @@ SteamAudioPlayer::~SteamAudioPlayer() {
 	iplAudioBufferFree(gs->ctx, &local_state.bufs.refl_out);
 	iplAudioBufferFree(gs->ctx, &local_state.bufs.path_mono);
 	iplAudioBufferFree(gs->ctx, &local_state.bufs.path_out);
+	iplAudioBufferFree(gs->ctx, &local_state.bufs.leak_mono);
+	iplAudioBufferFree(gs->ctx, &local_state.bufs.leak_ambi);
 }
 
 // Only ever called by a playback holding the link, which the destructor holds too.
@@ -228,13 +236,18 @@ void SteamAudioPlayer::init_local_state() {
 	}
 	local_state.cfg = cfg;
 
-	IPLSourceSettings src_cfg{};
-	src_cfg.flags = static_cast<IPLSimulationFlags>(IPL_SIMULATIONFLAGS_DIRECT | IPL_SIMULATIONFLAGS_REFLECTIONS | IPL_SIMULATIONFLAGS_PATHING);
 	// Registering a source changes the simulator, which Steam Audio forbids while a simulation
 	// is running. The server queues it and commits in its own safe window: this can run on the
-	// audio thread, which must never block on the ray tracer.
+	// audio thread, which must never block on the ray tracer. Pathing only: the reflection source,
+	// several MB, is made by the server when this one first wins a reflection slot.
+	IPLSourceSettings src_cfg{};
+	src_cfg.flags = IPL_SIMULATIONFLAGS_PATHING;
 	handleErr(iplSourceCreate(gs->sim, &src_cfg, &local_state.src.src));
 	SteamAudioServer::get_singleton()->add_source(local_state.src.src);
+	IPLSourceSettings direct_cfg{};
+	direct_cfg.flags = IPL_SIMULATIONFLAGS_DIRECT;
+	handleErr(iplSourceCreate(gs->direct_sim, &direct_cfg, &local_state.src.direct_src));
+	SteamAudioServer::get_singleton()->add_direct_source(local_state.src.direct_src, &local_state);
 
 	// One set of effects per source, not one shared set. Each carries its own overlap-save and
 	// filter state, so sharing them bleeds one source's audio into another and scrambles the
@@ -247,16 +260,14 @@ void SteamAudioPlayer::init_local_state() {
 	binaural_cfg.hrtf = gs->hrtf;
 	handleErr(iplBinauralEffectCreate(gs->ctx, &gs->audio_cfg, &binaural_cfg, &local_state.fx.binaural));
 
-	IPLReflectionEffectSettings refl_effect_cfg{};
-	refl_effect_cfg.type = effective_reflection_type(cfg, SteamAudioConfig::reflection_type);
-	refl_effect_cfg.irSize = int(SteamAudioConfig::max_refl_duration * float(gs->audio_cfg.samplingRate));
-	refl_effect_cfg.numChannels = ambisonic_channels_from(SteamAudioConfig::max_ambisonics_order);
-	handleErr(iplReflectionEffectCreate(gs->ctx, &gs->audio_cfg, &refl_effect_cfg, &local_state.fx.refl));
+	// The reflection effect comes with the reflection source, from the server.
+	local_state.fx.refl = nullptr;
 
 	IPLDirectEffectSettings path_eq_cfg{};
 	path_eq_cfg.numChannels = 1;
 	handleErr(iplDirectEffectCreate(gs->ctx, &gs->audio_cfg, &path_eq_cfg, &local_state.fx.path_eq));
 	handleErr(iplBinauralEffectCreate(gs->ctx, &gs->audio_cfg, &binaural_cfg, &local_state.fx.path_binaural));
+	handleErr(iplDirectEffectCreate(gs->ctx, &gs->audio_cfg, &path_eq_cfg, &local_state.fx.refl_eq));
 	local_state.path_sh.assign(ambisonic_channels_from(SteamAudioConfig::max_ambisonics_order), 0.0f);
 
 	local_state.fx.refl_dec = create_ambisonics_decode_effect(
@@ -270,6 +281,8 @@ void SteamAudioPlayer::init_local_state() {
 	handleErr(iplAudioBufferAllocate(gs->ctx, 2, gs->audio_cfg.frameSize, &local_state.bufs.refl_out));
 	handleErr(iplAudioBufferAllocate(gs->ctx, 1, gs->audio_cfg.frameSize, &local_state.bufs.path_mono));
 	handleErr(iplAudioBufferAllocate(gs->ctx, 2, gs->audio_cfg.frameSize, &local_state.bufs.path_out));
+	handleErr(iplAudioBufferAllocate(gs->ctx, 1, gs->audio_cfg.frameSize, &local_state.bufs.leak_mono));
+	handleErr(iplAudioBufferAllocate(gs->ctx, ambisonic_channels_from(SteamAudioConfig::max_ambisonics_order), gs->audio_cfg.frameSize, &local_state.bufs.leak_ambi));
 	local_state.src.player = this;
 
 	SteamAudio::log(SteamAudio::log_debug, "init local state done");
@@ -284,6 +297,10 @@ void SteamAudioPlayer::_notification(int p_what) {
 	switch (p_what) {
 		case NOTIFICATION_ENTER_TREE:
 			ready_internal();
+			// Leaving the tree took it off the server's list, and a reparented player comes back.
+			if (!Engine::get_singleton()->is_editor_hint() && is_local_state_init.load()) {
+				SteamAudioServer::get_singleton()->add_local_state(&local_state);
+			}
 			break;
 		case NOTIFICATION_EXIT_TREE:
 			// Unconditional: see the destructor. Removal is idempotent.
@@ -330,13 +347,16 @@ void SteamAudioPlayer::ready_internal() {
 	}
 
 	auto str = dynamic_cast<SteamAudioStream *>(get_stream().ptr());
-	if (str == nullptr) {
+	// duplicate() copies the stream property too, and the original's stream only plays through the original.
+	if (str == nullptr || str->link != link) {
 		if (is_autoplay_enabled()) {
 			stop();
 		}
 		Ref<SteamAudioStream> new_stream;
 		new_stream.instantiate();
-		if (get_stream().ptr() != nullptr) {
+		if (str != nullptr) {
+			new_stream->set_stream(str->get_stream());
+		} else if (get_stream().ptr() != nullptr) {
 			new_stream->set_stream(get_stream());
 		}
 		set_stream(new_stream);
@@ -543,6 +563,29 @@ bool SteamAudioPlayer::is_reflection_active() {
 	return is_local_state_init.load() && local_state.refl_in_range.load();
 }
 
+// Game thread; for probes. Fields written by the tick on this same thread, or atomics.
+Dictionary SteamAudioPlayer::get_debug_state() {
+	Dictionary d;
+	if (!is_local_state_init.load()) {
+		return d;
+	}
+	LocalSteamAudioState &ls = local_state;
+	d["refl_type"] = int(ls.refl_fx_type);
+	d["refl_fx"] = ls.fx.refl != nullptr;
+	d["leak_fx"] = ls.fx.leak != nullptr;
+	d["leak_in_range"] = ls.leak_in_range.load();
+	d["source_ear"] = ls.source_ear_valid ? Variant(Vector3(ls.source_ear.x, ls.source_ear.y, ls.source_ear.z)) : Variant();
+	d["refl_in_range"] = ls.refl_in_range.load();
+	d["refl_in_sim"] = ls.refl_in_sim;
+	d["refl_swap"] = ls.refl_swap_at != 0;
+	d["path_active"] = ls.path_active.load();
+	d["path_slot"] = ls.path_slot;
+	d["virtual"] = ls.voice_virtual.load();
+	d["loudness"] = ls.loudness;
+	d["audibility"] = ls.audibility;
+	return d;
+}
+
 float SteamAudioPlayer::get_occlusion_level() {
 	if (!is_local_state_init.load()) {
 		return 0.0f;
@@ -580,6 +623,8 @@ bool SteamAudioPlayer::is_baked_reverb_on() { return cfg.is_baked_reverb_on; }
 void SteamAudioPlayer::set_baked_reverb_on(bool p_on) { cfg.is_baked_reverb_on = p_on; cfg_dirty.store(true); }
 float SteamAudioPlayer::get_reflection_mix() { return cfg.reflection_mix; }
 void SteamAudioPlayer::set_reflection_mix(float p_reflection_mix) { cfg.reflection_mix = CLAMP(p_reflection_mix, 0.0f, 2.0f); cfg_dirty.store(true); }
+float SteamAudioPlayer::get_hidden_reflection_mix() { return cfg.hidden_reflection_mix; }
+void SteamAudioPlayer::set_hidden_reflection_mix(float p_mix) { cfg.hidden_reflection_mix = CLAMP(p_mix, 0.0f, 2.0f); cfg_dirty.store(true); }
 float SteamAudioPlayer::get_direct_mix() { return cfg.direct_mix; }
 void SteamAudioPlayer::set_direct_mix(float p_direct_mix) { cfg.direct_mix = CLAMP(p_direct_mix, 0.0f, 1.0f); cfg_dirty.store(true); }
 bool SteamAudioPlayer::is_reflection_parametric() { return cfg.reflection_parametric; }
