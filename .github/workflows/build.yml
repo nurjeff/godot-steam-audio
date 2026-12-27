@@ -66,8 +66,8 @@ jobs:
         run: make ios-deps
       - name: build
         run: |
-          scons platform=macos target=template_debug && \
-          scons platform=macos target=template_release && \
+          scons platform=macos macos_deployment_target=11.0 target=template_debug && \
+          scons platform=macos macos_deployment_target=11.0 target=template_release && \
           scons platform=ios arch=arm64 target=template_debug && \
           scons platform=ios arch=arm64 target=template_release
           cp src/lib/godot-cpp/bin/libgodot-cpp.ios.template_debug.arm64.a project/addons/godot-steam-audio/bin/ios/
