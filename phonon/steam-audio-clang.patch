@@ -1,0 +1,236 @@
+diff --git a/core/CMakeLists.txt b/core/CMakeLists.txt
+index 9553e7f..33e4854 100644
+--- a/core/CMakeLists.txt
++++ b/core/CMakeLists.txt
+@@ -122,8 +122,14 @@ endif()
+ # COMPILER FLAGS
+ #
+ 
++# MinGW flags (Clang; GCC misaligns AVX spills on Win64)
++if (MINGW)
++    add_compile_definitions(WIN32 WINDOWS UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX $<$<NOT:$<CONFIG:Debug>>:NDEBUG>)
++    add_compile_options(-Wno-deprecated-declarations -Wno-ignored-attributes)
++endif()
++
+ # Windows flags
+-if (IPL_OS_WINDOWS)
++if (MSVC)
+     add_compile_definitions(
+         WIN32
+         WINDOWS
+@@ -248,7 +254,7 @@ find_package(MySOFA REQUIRED)
+ find_package(FlatBuffers REQUIRED)
+ 
+ if (STEAMAUDIO_ENABLE_EMBREE)
+-    find_package(ISPC 1.12 EXACT)
++    find_package(ISPC)
+     find_package(Embree 4)
+     if (NOT ISPC_FOUND OR NOT Embree_FOUND)
+         message(STATUS "Disabling Embree")
+diff --git a/core/build/FindEmbree.cmake b/core/build/FindEmbree.cmake
+index 09ec2c1..5465c38 100644
+--- a/core/build/FindEmbree.cmake
++++ b/core/build/FindEmbree.cmake
+@@ -63,6 +63,11 @@ if (NOT IPL_OS_MACOS)
+ 		PATHS ${CMAKE_HOME_DIRECTORY}/deps/embree/lib/${IPL_BIN_SUBDIR}/release
+ 	)
+ 
++	find_library(Embree_avx512_LIBRARY
++		NAMES embree_avx512
++		PATHS ${CMAKE_HOME_DIRECTORY}/deps/embree/lib/${IPL_BIN_SUBDIR}/release
++	)
++
+ 	find_library(Embree_avx2_LIBRARY
+ 		NAMES embree_avx2
+ 		PATHS ${CMAKE_HOME_DIRECTORY}/deps/embree/lib/${IPL_BIN_SUBDIR}/release
+@@ -208,7 +213,7 @@ if (Embree_FOUND)
+ 		if (IPL_OS_MACOS)
+ 			target_link_libraries(Embree INTERFACE Embree::lexers Embree::math Embree::simd Embree::sys Embree::tasking Embree::sse2)
+ 		else()
+-			target_link_libraries(Embree INTERFACE Embree::lexers Embree::math Embree::simd Embree::sys Embree::tasking Embree::sse2 Embree::sse4 Embree::avx Embree::avx2)
++			target_link_libraries(Embree INTERFACE Embree::lexers Embree::math Embree::simd Embree::sys Embree::tasking Embree::sse2 Embree::sse4 Embree::avx Embree::avx2 ${Embree_avx512_LIBRARY})
+ 		endif()
+ 
+ 		add_library(Embree::Embree ALIAS Embree)
+diff --git a/core/src/benchmark/CMakeLists.txt b/core/src/benchmark/CMakeLists.txt
+index 111f954..b8f40a6 100644
+--- a/core/src/benchmark/CMakeLists.txt
++++ b/core/src/benchmark/CMakeLists.txt
+@@ -48,7 +48,7 @@ target_link_libraries(phonon_perf PRIVATE core hrtf)
+ 
+ target_compile_definitions(phonon_perf PRIVATE STEAMAUDIO_BUILDING_CORE)
+ 
+-if (IPL_OS_WINDOWS AND IPL_CPU_X64)
++if (MSVC AND IPL_CPU_X64)
+ 	set_target_properties(phonon_perf PROPERTIES LINK_FLAGS "/DELAYLOAD:opencl.dll /DELAYLOAD:gpuutilities.dll /DELAYLOAD:trueaudionext.dll")
+ endif()
+ 
+diff --git a/core/src/core/CMakeLists.txt b/core/src/core/CMakeLists.txt
+index bff7f30..a9c8147 100644
+--- a/core/src/core/CMakeLists.txt
++++ b/core/src/core/CMakeLists.txt
+@@ -513,7 +513,7 @@ if (STEAMAUDIO_ENABLE_AVX)
+         float8_delay.cpp
+         float8_reverb_effect.cpp
+     )
+-	if (IPL_OS_WINDOWS)
++	if (MSVC)
+         set_source_files_properties(
+             float8_iir.cpp
+             float8_delay.cpp
+@@ -593,14 +593,16 @@ endif()
+ target_include_directories(core PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
+ 
+ if (IPL_OS_WINDOWS)
+-    target_link_libraries(core PUBLIC delayimp)
++    if (MSVC)
++        target_link_libraries(core PUBLIC delayimp)
++    endif()
+ elseif (IPL_OS_LINUX)
+     target_link_libraries(core PUBLIC m dl pthread)
+ elseif (IPL_OS_ANDROID)
+     target_link_libraries(core PUBLIC log android)
+ endif()
+ 
+-if (IPL_OS_LINUX)
++if (IPL_OS_LINUX OR MINGW)
+     target_link_libraries(core PUBLIC -Wl,--start-group)
+ endif()
+ 
+@@ -637,7 +639,7 @@ if (STEAMAUDIO_ENABLE_TRUEAUDIONEXT)
+     target_link_libraries(core PUBLIC TrueAudioNext::TrueAudioNext)
+ endif()
+ 
+-if (IPL_OS_LINUX)
++if (IPL_OS_LINUX OR MINGW)
+     target_link_libraries(core PUBLIC -Wl,--end-group)
+ endif()
+ 
+@@ -678,7 +680,10 @@ if (IPL_OS_LINUX)
+     target_link_options(phonon PRIVATE -Wl,--exclude-libs,ALL)
+ endif()
+ 
+-if (IPL_OS_WINDOWS AND IPL_CPU_X64 AND BUILD_SHARED_LIBS)
++if (MINGW)
++    add_library(msvc_runtime_shim STATIC msvc_runtime_shim.c)
++    target_link_libraries(core PUBLIC msvc_runtime_shim ole32)
++elseif (IPL_OS_WINDOWS AND IPL_CPU_X64 AND BUILD_SHARED_LIBS)
+     set_target_properties(phonon PROPERTIES LINK_FLAGS "/DELAYLOAD:opencl.dll /DELAYLOAD:gpuutilities.dll /DELAYLOAD:trueaudionext.dll")
+ endif()
+ 
+diff --git a/core/src/core/avx_float8.h b/core/src/core/avx_float8.h
+index 7a34b48..04866d9 100644
+--- a/core/src/core/avx_float8.h
++++ b/core/src/core/avx_float8.h
+@@ -130,7 +130,7 @@ namespace float8
+     }
+ }
+ 
+-#if defined(IPL_OS_WINDOWS)
++#if defined(IPL_COMPILER_MSVC)
+ inline float8_t operator+(float8_t a,
+                           float8_t b)
+ {
+diff --git a/core/src/core/float4.h b/core/src/core/float4.h
+index a221372..7a498ac 100644
+--- a/core/src/core/float4.h
++++ b/core/src/core/float4.h
+@@ -41,7 +41,7 @@ namespace float4
+ 
+ }
+ 
+-#if defined(IPL_OS_WINDOWS)
++#if defined(IPL_COMPILER_MSVC)
+ 
+ namespace ipl {
+ 
+diff --git a/core/src/core/iir.h b/core/src/core/iir.h
+index 4f5e4b7..3a11c10 100644
+--- a/core/src/core/iir.h
++++ b/core/src/core/iir.h
+@@ -272,7 +272,7 @@ private:
+     float (IIRFilterer::* m_applyFloat)(float);
+     float4_t (IIRFilterer::* m_applyFloat4)(float4_t);
+ #if defined(IPL_ENABLE_FLOAT8)
+-    float8_t (IPL_FLOAT8_ATTR IIRFilterer::* m_applyFloat8)(float8_t);
++    float8_t (IIRFilterer::* m_applyFloat8)(float8_t);
+ #endif
+     void (IIRFilterer::* m_applyFloatArray)(int, const float*, float*);
+ 
+diff --git a/core/src/core/library.cpp b/core/src/core/library.cpp
+index 6009e56..40b9639 100644
+--- a/core/src/core/library.cpp
++++ b/core/src/core/library.cpp
+@@ -22,8 +22,10 @@
+ #include <algorithm>
+ 
+ #if defined(IPL_OS_WINDOWS)
++#if defined(_MSC_VER)
+ #include <delayimp.h>
+ #endif
++#endif
+ 
+ #include "error.h"
+ 
+@@ -175,7 +177,7 @@ void Library::unload(HMODULE library)
+ void* Library::getFunction(HMODULE library,
+                            const char* name)
+ {
+-    return GetProcAddress(library, name);
++    return reinterpret_cast<void*>(GetProcAddress(library, name));
+ }
+ #else
+ void* Library::load(const char* name)
+diff --git a/core/src/core/msvc_runtime_shim.c b/core/src/core/msvc_runtime_shim.c
+new file mode 100644
+index 0000000..d3953bf
+--- /dev/null
++++ b/core/src/core/msvc_runtime_shim.c
+@@ -0,0 +1,22 @@
++// The MSVC-built Intel IPP libraries expect a few symbols of the MSVC runtime.
++#if defined(__MINGW32__)
++#include <stdint.h>
++#include <windows.h>
++
++int _fltused = 0x9875;
++uintptr_t __security_cookie = 0x00002B992DDFA232ull;
++
++void __security_check_cookie(uintptr_t cookie)
++{
++    if (cookie != __security_cookie)
++        __fastfail(FAST_FAIL_STACK_COOKIE_CHECK_FAILURE);
++}
++
++EXCEPTION_DISPOSITION __GSHandlerCheck(PEXCEPTION_RECORD record, PVOID frame, PCONTEXT context, PDISPATCHER_CONTEXT dispatcher)
++{
++    (void) record; (void) frame; (void) context; (void) dispatcher;
++    return ExceptionContinueSearch;
++}
++
++__asm__(".globl __chkstk\n__chkstk:\n    jmp ___chkstk_ms\n");
++#endif
+diff --git a/core/src/core/pch.h b/core/src/core/pch.h
+index 56e5f23..761f380 100644
+--- a/core/src/core/pch.h
++++ b/core/src/core/pch.h
+@@ -71,6 +71,7 @@
+ #if defined(IPL_OS_WINDOWS)
+ #ifdef __cplusplus
+ #include <codecvt>
++#include <locale>
+ #endif
+ #include <Windows.h>
+ #include <delayimp.h>
+diff --git a/core/src/test/CMakeLists.txt b/core/src/test/CMakeLists.txt
+index d4f327e..c9f6241 100644
+--- a/core/src/test/CMakeLists.txt
++++ b/core/src/test/CMakeLists.txt
+@@ -64,7 +64,7 @@ target_link_libraries(phonon_test PRIVATE core hrtf Catch::Catch)
+ 
+ target_compile_definitions(phonon_test PRIVATE STEAMAUDIO_BUILDING_CORE)
+ 
+-if (IPL_OS_WINDOWS AND IPL_CPU_X64)
++if (MSVC AND IPL_CPU_X64)
+     set_target_properties(phonon_test PROPERTIES LINK_FLAGS "/DELAYLOAD:opencl.dll /DELAYLOAD:gpuutilities.dll /DELAYLOAD:trueaudionext.dll")
+ endif()
+ 
