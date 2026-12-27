@@ -5,6 +5,7 @@
 #include "material.hpp"
 #include "phonon.h"
 #include <atomic>
+#include <vector>
 
 using namespace godot;
 

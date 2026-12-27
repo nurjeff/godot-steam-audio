@@ -9,6 +9,8 @@ if (not (os.path.isdir(godot_cpp_path) and os.listdir(godot_cpp_path))) or (not 
     git submodule update --init --recursive""")
     Exit(1)
 
+# The oldest Godot the extension loads in; godot-cpp would otherwise ask for its newest.
+ARGUMENTS.setdefault("api_version", "4.4")
 env = SConscript("src/lib/godot-cpp/SConstruct")
 
 steam_audio_lib_path = env.get("STEAM_AUDIO_LIB_PATH", "src/lib/steamaudio/lib")

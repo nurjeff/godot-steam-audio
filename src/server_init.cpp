@@ -24,7 +24,7 @@ IPLAudioSettings create_audio_cfg() {
 		sample_rate = 48000;
 	}
 	int output_latency = ProjectSettings::get_singleton()->get_setting("audio/driver/output_latency");
-	int frame_size = closest_power_of_2(output_latency * sample_rate / 1000);
+	int frame_size = Math::closest_power_of_2(uint32_t(output_latency * sample_rate / 1000));
 	return IPLAudioSettings{ sample_rate, int(frame_size) };
 }
 
@@ -126,6 +126,8 @@ IPLContext create_ctx() {
 	IPLContextSettings ctx_cfg{};
 	ctx_cfg.version = STEAMAUDIO_VERSION;
 	ctx_cfg.logCallback = log_callback;
+	// Left at its default, Steam Audio mixes with SSE2 only. This is an upper limit, lowered to what the CPU has.
+	ctx_cfg.simdLevel = IPL_SIMDLEVEL_AVX2;
 	IPLContext ctx = nullptr;
 	IPLerror err = iplContextCreate(&ctx_cfg, &ctx);
 	handleErr(err);

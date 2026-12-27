@@ -6,6 +6,7 @@
 #include "phonon.h"
 #include "steam_audio.hpp"
 #include <godot_cpp/variant/packed_string_array.hpp>
+#include <vector>
 
 using namespace godot;
 

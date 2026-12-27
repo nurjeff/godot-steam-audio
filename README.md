@@ -5,7 +5,7 @@ into Godot 4.4. This adds sound effects such as occlusion and reverb into the en
 ## About this fork
 
 A maintained fork of [stechyo/godot-steam-audio](https://github.com/stechyo/godot-steam-audio), built
-against Steam Audio 4.8.0 and godot-cpp 4.4, developed and tested on Godot 4.7.2. It exists because
+against Steam Audio 4.8.1 and godot-cpp 10, developed and tested on Godot 4.8. It exists because
 upstream cannot change its acoustic scene at run time without crashing, and because a game needs more
 than upstream exposes.
 
