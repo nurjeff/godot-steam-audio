@@ -1,10 +1,10 @@
-name: phonon-linux
-run-name: Build libphonon.so
+name: phonon
+run-name: Build libphonon.so and libphonon.dylib
 on:
   workflow_dispatch:
 
 jobs:
-  phonon:
+  linux:
     # Its glibc is what players need at least.
     runs-on: ubuntu-22.04
     steps:
@@ -16,4 +16,29 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: phonon-linux
+          path: ${{ runner.temp }}/phonon/out/
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: build
+        run: bash phonon/build.sh "$RUNNER_TEMP/phonon"
+      # Intel Macs keep Valve's code, which has Embree there.
+      - name: add Valve's Intel half
+        run: |
+          curl -fsSLO https://github.com/ValveSoftware/steam-audio/releases/download/v4.8.1/steamaudio_4.8.1.zip
+          unzip -q -j steamaudio_4.8.1.zip steamaudio/lib/osx/libphonon.dylib -d valve
+          cd "$RUNNER_TEMP/phonon/out"
+          lipo "$GITHUB_WORKSPACE/valve/libphonon.dylib" -thin x86_64 -output intel.dylib
+          lipo -create libphonon.dylib intel.dylib -output universal.dylib
+          rm intel.dylib
+          mv universal.dylib libphonon.dylib
+          codesign --force --sign - libphonon.dylib
+          lipo -info libphonon.dylib
+          otool -L -arch all "$GITHUB_WORKSPACE/valve/libphonon.dylib" libphonon.dylib
+          ./benchmark ./libphonon.dylib 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: phonon-macos
           path: ${{ runner.temp }}/phonon/out/

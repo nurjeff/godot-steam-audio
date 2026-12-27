@@ -1,8 +1,18 @@
 diff --git a/core/CMakeLists.txt b/core/CMakeLists.txt
-index 9553e7f..793c2b1 100644
+index 9553e7f..3a7cfc7 100644
 --- a/core/CMakeLists.txt
 +++ b/core/CMakeLists.txt
-@@ -122,8 +122,14 @@ endif()
+@@ -59,6 +59,9 @@ elseif (IPL_OS_LINUX)
+         set(IPL_CPU_X86 TRUE)
+     endif()
+ elseif (IPL_OS_MACOS)
++    if (CMAKE_OSX_ARCHITECTURES STREQUAL "arm64") # otherwise universal
++        set(IPL_CPU_ARMV8 TRUE)
++    endif()
+ elseif (IPL_OS_ANDROID)
+     if (CMAKE_ANDROID_ARCH STREQUAL "arm")
+         set(IPL_CPU_ARMV7 TRUE)
+@@ -122,8 +125,14 @@ endif()
  # COMPILER FLAGS
  #
  
@@ -18,7 +28,7 @@ index 9553e7f..793c2b1 100644
      add_compile_definitions(
          WIN32
          WINDOWS
-@@ -162,9 +168,6 @@ if (IPL_OS_LINUX)
+@@ -162,15 +171,14 @@ if (IPL_OS_LINUX)
      if (IPL_CPU_X86)
          add_compile_options(-m32 -mfpmath=sse -march=native)
      endif()
@@ -28,7 +38,28 @@ index 9553e7f..793c2b1 100644
  endif()
  
  # macOS flags
-@@ -248,7 +251,7 @@ find_package(MySOFA REQUIRED)
+ if (IPL_OS_MACOS)
+-    set(CMAKE_OSX_ARCHITECTURES "x86_64;arm64")
+-    set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13")
++    if (NOT IPL_CPU_ARMV8)
++        set(CMAKE_OSX_ARCHITECTURES "x86_64;arm64")
++        set(CMAKE_OSX_DEPLOYMENT_TARGET "10.13")
++    endif()
+     add_compile_options(-Wno-extern-c-compat) # Suppress warning about empty API structs.
+     add_compile_options(-Wno-unknown-attributes) # Suppress warning in FlatBuffers.
+ endif()
+@@ -231,6 +239,10 @@ if (STEAMAUDIO_ENABLE_FFTS)
+     endif()
+ endif()
+ 
++if (IPL_OS_MACOS AND IPL_CPU_ARMV8)
++    set(FFT_LIBRARY VDSP)
++endif()
++
+ if (NOT FFT_LIBRARY)
+     find_package(PFFFT REQUIRED)
+     set(FFT_LIBRARY PFFFT)
+@@ -248,7 +260,7 @@ find_package(MySOFA REQUIRED)
  find_package(FlatBuffers REQUIRED)
  
  if (STEAMAUDIO_ENABLE_EMBREE)
@@ -76,10 +107,34 @@ index 111f954..b8f40a6 100644
  endif()
  
 diff --git a/core/src/core/CMakeLists.txt b/core/src/core/CMakeLists.txt
-index bff7f30..a9c8147 100644
+index bff7f30..99f333a 100644
 --- a/core/src/core/CMakeLists.txt
 +++ b/core/src/core/CMakeLists.txt
-@@ -513,7 +513,7 @@ if (STEAMAUDIO_ENABLE_AVX)
+@@ -97,6 +97,12 @@ if (STEAMAUDIO_ENABLE_EMBREE)
+         list(APPEND ISPC_FLAGS --arch=x86)
+     endif()
+ 
++    if (IPL_OS_MACOS AND IPL_CPU_ARMV8)
++        set(ISPC_OUTPUTS ${ISPC_HEADER} ${ISPC_OBJECT})
++        set(ISPC_FLAGS_HEADER --target=neon-i32x4)
++        set(ISPC_FLAGS_OBJECT --target=neon-i32x4)
++        list(APPEND ISPC_FLAGS --arch=aarch64 --darwin-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET})
++    endif()
+     add_custom_command(
+         OUTPUT      ${ISPC_OUTPUTS}
+         DEPENDS     ${ISPC_SOURCE}
+@@ -495,6 +501,10 @@ if (FFT_LIBRARY STREQUAL "IPP")
+             vdsp_fft.cpp
+         )
+     endif()
++elseif (FFT_LIBRARY STREQUAL "VDSP")
++    target_sources(core PRIVATE
++        vdsp_fft.cpp
++    )
+ elseif (FFT_LIBRARY STREQUAL "FFTS")
+     target_sources(core PRIVATE
+         ffts_fft.cpp
+@@ -513,7 +523,7 @@ if (STEAMAUDIO_ENABLE_AVX)
          float8_delay.cpp
          float8_reverb_effect.cpp
      )
@@ -88,7 +143,7 @@ index bff7f30..a9c8147 100644
          set_source_files_properties(
              float8_iir.cpp
              float8_delay.cpp
-@@ -593,14 +593,16 @@ endif()
+@@ -593,14 +603,16 @@ endif()
  target_include_directories(core PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
  
  if (IPL_OS_WINDOWS)
@@ -107,7 +162,16 @@ index bff7f30..a9c8147 100644
      target_link_libraries(core PUBLIC -Wl,--start-group)
  endif()
  
-@@ -637,7 +639,7 @@ if (STEAMAUDIO_ENABLE_TRUEAUDIONEXT)
+@@ -615,6 +627,8 @@ if (FFT_LIBRARY STREQUAL "IPP")
+     if (IPL_OS_MACOS)
+         target_link_libraries(core PUBLIC "-framework Accelerate")
+     endif()
++elseif (FFT_LIBRARY STREQUAL "VDSP")
++    target_link_libraries(core PUBLIC "-framework Accelerate")
+ elseif (FFT_LIBRARY STREQUAL "FFTS")
+     target_link_libraries(core PUBLIC FFTS::FFTS)
+ elseif (FFT_LIBRARY STREQUAL "PFFFT")
+@@ -637,7 +651,7 @@ if (STEAMAUDIO_ENABLE_TRUEAUDIONEXT)
      target_link_libraries(core PUBLIC TrueAudioNext::TrueAudioNext)
  endif()
  
@@ -116,7 +180,7 @@ index bff7f30..a9c8147 100644
      target_link_libraries(core PUBLIC -Wl,--end-group)
  endif()
  
-@@ -678,7 +680,10 @@ if (IPL_OS_LINUX)
+@@ -678,7 +692,10 @@ if (IPL_OS_LINUX)
      target_link_options(phonon PRIVATE -Wl,--exclude-libs,ALL)
  endif()
  

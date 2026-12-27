@@ -95,11 +95,16 @@ IPLSimulator create_simulator(IPLContext ctx, IPLAudioSettings audio_cfg, IPLSce
 IPLSceneSettings create_scene_cfg(IPLContext ctx) {
 	IPLSceneSettings scene_cfg = {};
 
-	if (SteamAudioConfig::scene_type == IPL_SCENETYPE_EMBREE &&
+	if (SteamAudioConfig::scene_type == IPL_SCENETYPE_EMBREE && embree_dev == nullptr &&
 			OS::get_singleton()->get_name() == "macOS" &&
 			Engine::get_singleton()->get_architecture_name() == "arm64") {
-		SteamAudioConfig::scene_type = IPL_SCENETYPE_DEFAULT;
-		SteamAudio::log(SteamAudio::log_info, "Embree is not supported on Apple Silicon, reverting to default scene type.");
+		// Valve's own library has no Embree for Apple Silicon, the one from phonon/build.sh has.
+		IPLEmbreeDeviceSettings embree_cfg{};
+		if (iplEmbreeDeviceCreate(ctx, &embree_cfg, &embree_dev) != IPL_STATUS_SUCCESS) {
+			embree_dev = nullptr;
+			SteamAudioConfig::scene_type = IPL_SCENETYPE_DEFAULT;
+			SteamAudio::log(SteamAudio::log_info, "This phonon library has no Embree for Apple Silicon, reverting to default scene type.");
+		}
 	} else if (SteamAudioConfig::scene_type == IPL_SCENETYPE_EMBREE &&
 			OS::get_singleton()->get_name() == "Android") {
 		SteamAudioConfig::scene_type = IPL_SCENETYPE_DEFAULT;

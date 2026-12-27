@@ -88,12 +88,14 @@ passes, so the changes wait for the next gap instead of the game waiting for the
 source needs to have reverb is made ahead on the worker and reused: made on the game thread when a sound
 started, it cost up to 5 ms of that frame.
 
-`phonon/build.sh` builds `phonon.dll` and `libphonon.so` itself, with a newer Embree and Intel IPP than
-Valve links into its releases, and runs Steam Audio's own tests on them. On Windows it takes Git Bash and
-WinLibs' Clang; the Linux one to ship comes from the `phonon-linux` workflow, built on an older glibc.
+`phonon/build.sh` builds `phonon.dll`, `libphonon.so` and `libphonon.dylib` itself, with a newer Embree
+and Intel IPP than Valve links into its releases, and runs Steam Audio's own tests on them. On Windows it
+takes Git Bash and WinLibs' Clang. The ones to ship for Linux and macOS come from the `phonon` workflow:
+the Linux one is built on an older glibc, and the macOS one has our build for Apple Silicon, where Valve's
+has no Embree at all, next to Valve's own for Intel Macs.
 
-Windows and Linux x86-64 are built and exercised; Android, macOS and iOS come from CI and are
-unverified. Single listener only.
+Windows, Linux x86-64 and macOS on Apple Silicon are built and exercised; Android, iOS and Intel Macs come
+from CI and are unverified. Single listener only.
 
 This extension has been created and maintained by me (@stechyo), but due to a lack of time/interest in game
 development in the past year this is not really being maintained/developed at the rate it could be. I am, of
